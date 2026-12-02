@@ -935,7 +935,7 @@ const isFlex = () => S.settings.modell === "woche";
 const nurStd = () => S.settings.erfassung === "stunden";
 /* Funktionen im Profil ein-/ausblendbar (Standard: alles an). Ausblenden löscht keine Daten. */
 const FUNKTIONEN = { baust: "Baustellen (offene Arbeiten)", fotos: "Fotos pro Tag", mittag: "Mittagspause stempeln", kaffee: "Kaffeepause", betrieb: "Betrieb einstempeln", kunden: "Kunden", km: "Kilometer", projekt: "Projekt / Kostenstelle", verdienst: "Verdienst im Monat" };
-const APP_VER = "5.5";
+const APP_VER = "5.6";
 const on = k => (S.settings.zeigen || {})[k] !== false;
 /* "8", "7,5", "7.25", "7:30" → Minuten (null wenn ungültig) */
 function parseStd(v) {
@@ -1977,7 +1977,9 @@ const matNames = rk => { const e = rk.nr && kstamm()[rk.nr]; return [rk.name, ..
 const myName = () => (S.settings.name || "").trim() || "Ohne Name";
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const bsAll = () => S.settings.baust || {};
-function bsFind(label) { const b = bsAll(), rk = resolveKunde(label); if (rk.nr && b["#" + rk.nr]) return "#" + rk.nr; for (const x of matNames(rk)) if (b[x]) return x; return null; }
+// Allgemeine Materialliste (gehört zu keinem Kunden, ist im Reiter Baustellen immer oben)
+const MAT_KEY = "*material", MAT_NAME = "Materialliste";
+function bsFind(label) { if (label === MAT_KEY) return MAT_KEY; const b = bsAll(), rk = resolveKunde(label); if (rk.nr && b["#" + rk.nr]) return "#" + rk.nr; for (const x of matNames(rk)) if (b[x]) return x; return null; }
 const bsLive = (key, kind) => ((bsAll()[key] || {}).items || []).filter(i => !i.del && (i.kind || "todo") === kind);
 const bsOpen = label => { const k = bsFind(label); return k ? bsLive(k, "todo").filter(i => !i.done) : []; };
 const matLines = label => { const k = bsFind(label); return k ? bsLive(k, "mat").filter(i => !i.done).map(i => i.t) : []; };
@@ -1991,11 +1993,12 @@ function setMat(name, text) {
   });
 }
 function bsLabelOf(key, fallback) {
+  if (key === MAT_KEY) return MAT_NAME;
   if (key.startsWith("#")) { const nr = key.slice(1), e = kstamm()[nr]; return kLabel({ nr, name: e ? e.name : stripNr(nr, String(fallback || "").replace(/^#?\d+\s*[·\-–:]?\s*/, "")) }); }
   return fallback || key;
 }
 function bsUpdate(label, fn) {
-  const b = { ...bsAll() }, key = bsFind(label) || matKey(label), e = b[key] ? { ...b[key], items: [...(b[key].items || [])] } : { name: kLabel(resolveKunde(label)), items: [] };
+  const b = { ...bsAll() }, key = bsFind(label) || matKey(label), e = b[key] ? { ...b[key], items: [...(b[key].items || [])] } : { name: key === MAT_KEY ? MAT_NAME : kLabel(resolveKunde(label)), items: [] };
   fn(e); e.at = Date.now(); if (e.items.some(i => !i.del)) e.hid = false; b[key] = e; S.settings.baust = b; saveSettings(); tmSoon();
 }
 // Neuer Stand immer später als der alte, auch wenn die Handy-Uhr eines Kollegen nachgeht
@@ -2019,19 +2022,27 @@ function viewBaust() {
   const today = todayDs(), r = getRec(today) || {}, cards = new Map();
   const add = (key, label, heute) => { const c = cards.get(key) || { key, label, heute: false, at: 0 }; if (heute) c.heute = true; if (label && !c.label) c.label = label; cards.set(key, c); return c; };
   for (const k of r.kunden || []) if (!isBetr(k) && (k.name || k.nr)) { const l = kLabel({ nr: k.nr, name: kCurName(k) }); add(bsFind(l) || matKey(l), l, true); }
-  for (const [key, e] of Object.entries(bsAll())) if (!e.hid && (e.manual || (e.items || []).some(i => !i.del))) { const c = add(key, bsLabelOf(key, e.name)); c.at = Math.max(c.at, e.at || 0); }
+  for (const [key, e] of Object.entries(bsAll())) if (key !== MAT_KEY && !e.hid && (e.manual || (e.items || []).some(i => !i.del))) { const c = add(key, bsLabelOf(key, e.name)); c.at = Math.max(c.at, e.at || 0); }
   for (const x of Object.values(skLoad())) if (x.k && !x.del && !cards.has(x.k)) { const c = add(x.k, bsLabelOf(x.k, x.name)); c.at = Math.max(c.at, x.at || 0); }
   const list = [...cards.values()].map(c => ({ ...c, label: bsLabelOf(c.key, c.label) }))
     .map(c => ({ ...c, open: bsLive(c.key, "todo").filter(i => !i.done), mat: bsLive(c.key, "mat").filter(i => !i.done), done: [...bsLive(c.key, "todo"), ...bsLive(c.key, "mat")].filter(i => i.done).sort((a, b) => (b.at || 0) - (a.at || 0)), sk: skFor(c.key) }))
     .sort((a, b) => (b.heute - a.heute) || ((b.open.length + b.mat.length + b.sk.length > 0) - (a.open.length + a.mat.length + a.sk.length > 0)) || (b.at - a.at) || a.label.localeCompare(b.label, "de"));
   const row = (c, it) => `<div class="bs-row${it.done ? " done" : ""}"><button class="bs-chk" data-act="bsdone" data-k="${esc(c.key)}" data-id="${esc(it.id)}" aria-label="${it.done ? "Wieder offen" : "Erledigt"}">${it.done ? "✓" : ""}</button><span class="bs-t" data-act="bsedit" data-k="${esc(c.key)}" data-id="${esc(it.id)}">${it.done && it.kind === "mat" ? "📦 " : ""}${esc(it.t)}${it.by && it.by !== myName() ? `<small class="bs-by">${esc(it.by)}</small>` : ""}</span><button class="bs-x" data-act="bsdel" data-k="${esc(c.key)}" data-id="${esc(it.id)}" aria-label="Zeile löschen">×</button></div>`;
   const addLine = (c, kind, ph) => `<form class="bs-add" data-k="${esc(c.key)}" data-kind="${kind}"><input autocomplete="off" enterkeyhint="done" placeholder="${ph}" aria-label="${ph} bei ${esc(c.label)}"><button type="submit" aria-label="Zeile hinzufügen">+</button></form>`;
+  const ml = bsLive(MAT_KEY, "mat"), mOpen = ml.filter(i => !i.done), mDone = ml.filter(i => i.done).sort((a, b) => (b.at || 0) - (a.at || 0)), mc = { key: MAT_KEY, label: MAT_NAME };
+  const matCard = `<section class="card bs bs-matl" data-k="${MAT_KEY}">
+    <div class="bs-head"><b>📦 ${MAT_NAME}</b><small>${mOpen.length ? `${mOpen.length} offen` : "leer"}</small></div>
+    <p class="hint" style="margin:6px 0 0">Material, das du allgemein brauchst, egal für welchen Kunden. Abhaken, wenn besorgt, oder mit × löschen.</p>
+    ${mOpen.map(it => row(mc, it)).join("")}${addLine(mc, "mat", "Material …")}
+    ${mDone.length ? `<details class="bs-done"><summary>Besorgt (${mDone.length})</summary>${mDone.map(it => row(mc, it)).join("")}</details>` : ""}
+  </section>`;
   const nrOf = l => { const m = l.match(/^(\d+) · (.*)$/); return m ? `<span class="knr">${esc(m[1])}</span> ${esc(m[2])}` : esc(l); };
   return `<section class="card"><h2>Baustellen</h2>
     <p class="hint" style="margin:4px 0 10px">Was bei welcher Baustelle noch offen ist und was beim nächsten Mal zu erledigen ist. Abhaken, wenn erledigt. Offene Punkte siehst du auch beim Stempeln, sobald du beim Kunden ankommst.</p>
     ${tmStatusLine()}
     ${kdDatalist()}<form class="bs-add" id="bs-neu" style="border-bottom-style:solid"><input id="bs-neu-in" list="kd-list" autocomplete="off" enterkeyhint="done" placeholder="Neue Baustelle: Nr. oder Name" aria-label="Baustelle hinzufügen"><button type="submit" aria-label="Baustelle hinzufügen">+</button></form>
   </section>
+  ${matCard}
   ${list.length ? list.map(c => `<section class="card bs" data-k="${esc(c.key)}">
     <div class="bs-head${c.heute ? " heute" : ""}"><b>${nrOf(c.label)}</b><small>${c.heute ? "heute · " : ""}${c.open.length ? `${c.open.length} offen` : "nichts offen"}</small></div>
     <div class="bs-lbl">Noch zu erledigen</div>
@@ -2046,7 +2057,7 @@ function viewBaust() {
     ${!c.open.length && !c.mat.length && !c.sk.length && !c.heute ? `<div class="bs-foot"><button class="btn ghost" data-act="bsrm" data-k="${esc(c.key)}" style="color:var(--danger)">Baustelle entfernen</button></div>` : ""}
   </section>`).join("") : `<section class="card"><p class="hint" style="margin:0">Noch keine Baustellen. Oben eine Kundennummer oder einen Namen eintragen.</p></section>`}`;
 }
-const bsLabelByKey = key => { const card = document.querySelector(`.bs[data-k="${CSS.escape(key)}"] .bs-head b`); return card ? card.textContent.trim().replace(/^(\d+)\s+/, "$1 · ") : bsLabelOf(key, (bsAll()[key] || {}).name); };
+const bsLabelByKey = key => { if (key === MAT_KEY) return MAT_KEY; const card = document.querySelector(`.bs[data-k="${CSS.escape(key)}"] .bs-head b`); return card ? card.textContent.trim().replace(/^(\d+)\s+/, "$1 · ") : bsLabelOf(key, (bsAll()[key] || {}).name); };
 function bsRefocus(key, kind) { render(); const f = document.querySelector(`.bs-add[data-k="${CSS.escape(key)}"][data-kind="${kind}"] input`); if (f) f.focus({ preventScroll: true }); }
 document.addEventListener("submit", e => {
   const f = e.target.closest && e.target.closest(".bs-add"); if (!f) return;
