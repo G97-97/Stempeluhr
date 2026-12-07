@@ -677,7 +677,7 @@ function saveSettings() { S.settings.updatedAt = Date.now(); saveLocal(); schedu
 function monthSnapshot(mk) {
   const t = monthStats(mk), e = earn(t);
   return { soll: t.soll, ist: t.ist, saldo: t.saldo, worked: t.worked, workdays: t.workdays, urlaub: t.urlaub, krank: t.krank, arzt: t.arzt, km: t.km,
-    konto: totalSaldo(lastDayOf(mk)), kunden: customerStats(mk), verdienst: e.rate ? { basis: e.basis, rate: e.rate, sum: e.sum } : null };
+    konto: totalSaldo(lastDayOf(mk)), kunden: customerStats(mk), verdienst: e.rate || e.di ? { basis: e.basis, rate: e.rate, sum: e.sum, ...(e.di ? { diaeten: e.di.sum } : {}) } : null };
 }
 function closeMonths() {
   const cur = todayDs().slice(0, 7); let last = null;
@@ -903,26 +903,52 @@ function zuFor(t, rate, seit) {
   const z = zuschlag(from, lastDayOf(t.mk)); if (!z.extra) return null;
   return { ...z, sum: Math.round(z.extra / 60 * rate * 100) / 100 };
 }
-// Überstunden-Auszahlung für die Stundenaufzeichnung: Grundbetrag + Zuschlag
+// Überstunden-Auszahlung für die Stundenaufzeichnung: Grundbetrag + Zuschlag + Diäten
 function uePay(t) {
-  const rate = rateNum("ueber"), uo = ueberOffen(t); if (!rate) return null;
-  const base = uo.min > 0 ? Math.round(uo.min / 60 * rate * 100) / 100 : 0, zu = zuFor(t, rate, uo.seit);
-  if (!base && !zu) return null;
-  return { rate, uo, base, zu, total: Math.round((base + (zu ? zu.sum : 0)) * 100) / 100 };
+  const rate = rateNum("ueber"), uo = ueberOffen(t), di = diaeten(t.mk);
+  const base = rate && uo.min > 0 ? Math.round(uo.min / 60 * rate * 100) / 100 : 0, zu = rate ? zuFor(t, rate, uo.seit) : null;
+  if (!base && !zu && !di) return null;
+  const lines = [];
+  if (base) lines.push({ l: `Auszahlung bei ${eur(rate)} pro Überstunde (${bn()})${uo.seit ? `, offene ${hm(uo.min)} h seit ${fmtShort(uo.seit)}` : ""}`, v: base });
+  if (zu) lines.push({ l: `${zuLbl(zu)} (${eur(rate)} pro Stunde)`, v: zu.sum });
+  if (di) lines.push({ l: diLbl(di), v: di.sum });
+  const total = Math.round(lines.reduce((a, x) => a + x.v, 0) * 100) / 100;
+  return { rate, uo, base, zu, di, lines, total, totalLbl: lines.length > 1 ? `Auszahlung gesamt (${bn()})` : lines[0].l };
 }
 const zuLbl = zu => { const p = [...new Set(zu.days.map(d => d.pct))], sf = zu.days.every(d => !d.own && (d.grund === "Sonntag" || d.grund === "Feiertag"));
   return `${sf ? "Sonn-/Feiertagszuschlag" : "Zuschläge"}${p.length === 1 ? ` +${pctTxt(p[0])}` : ""} auf ${hm(zu.min)} h`; };
+/* Diäten: fester Betrag pro Arbeitsstunde an Tagen ohne Sollzeit (z. B. Freitag/Samstag als Überstundentag,
+   Sonntag, Feiertag). Gezählt wird die Arbeitszeit des Tages im Kalendermonat. Am Tag kann man Diäten
+   ausdrücklich ein- oder ausschalten (rec.di = "ja" | "nein"). Zeitkonto bleibt unverändert. */
+const diRate = () => { const v = parseFloat(String(S.settings.diaet || "").replace(",", ".")); return isFinite(v) && v > 0 ? Math.min(999, Math.round(v * 100) / 100) : 0; };
+function dayDi(ds, rec) {
+  rec = rec || getRec(ds) || {};
+  if (rec.di === "ja") return { on: true, own: true };
+  if (rec.di === "nein") return { on: false, own: true };
+  return { on: sollBase(ds) === 0 };
+}
+function diaeten(mk) {
+  const rate = diRate(); if (!rate || !mk) return null;
+  const d = { rate, min: 0, days: [] };
+  for (let ds = `${mk}-01`, to = lastDayOf(mk); ds <= to; ds = addDays(ds, 1)) {
+    const c = calc(ds); if (!c.counted || !(c.worked > 0) || !dayDi(ds, c.rec).on) continue;
+    d.min += c.worked; d.days.push({ ds, min: c.worked, own: !!c.rec.di });
+  }
+  if (!d.min) return null;
+  return { ...d, sum: Math.round(d.min / 60 * rate * 100) / 100 };
+}
+const diLbl = di => `Diäten ${hm(di.min)} h × ${eur(di.rate)} (${di.days.length} ${di.days.length === 1 ? "Tag" : "Tage"}${di.days.some(d => d.own) ? "" : " ohne Sollzeit"})`;
 function earn(t) {
   const basis = earnBasis(), rate = rateNum(basis), uo = basis === "ueber" ? ueberOffen(t) : null;
   const min = Math.max(0, { worked: t.worked, ist: t.ist, ueber: uo && uo.min, krank: t.krankMin }[basis]);
-  const grund = Math.round(min / 60 * rate * 100) / 100, zu = basis === "krank" ? null : zuFor(t, rate, uo && uo.seit);
-  return { basis, min, rate, grund, zu, sum: Math.round((grund + (zu ? zu.sum : 0)) * 100) / 100, seit: uo && uo.seit, uebertrag: uo && uo.uebertrag };
+  const grund = Math.round(min / 60 * rate * 100) / 100, zu = basis === "krank" ? null : zuFor(t, rate, uo && uo.seit), di = basis === "krank" ? null : diaeten(t.mk);
+  return { basis, min, rate, grund, zu, di, sum: Math.round((grund + (zu ? zu.sum : 0) + (di ? di.sum : 0)) * 100) / 100, seit: uo && uo.seit, uebertrag: uo && uo.uebertrag };
 }
 // Geldbeträge in der App verdeckt, bis man auf das Auge tippt (gilt bis die App geschlossen wird)
 let moneyShow = false;
 const mny = v => moneyShow ? v : "€ ••••";
 const moneyEye = () => `<button type="button" class="eye-btn" data-act="moneyeye" aria-pressed="${moneyShow}" aria-label="${moneyShow ? "Beträge verbergen" : "Beträge anzeigen"}">${moneyShow ? "🙈" : "👁"}</button>`;
-const earnLine = e => `${EARN_BASIS[e.basis]} ${dec(e.min)} h × ${eur(e.rate)}${e.zu ? ` = ${eur(e.grund)}, plus ${zuLbl(e.zu)} ${eur(e.zu.sum)}` : ""} = ${eur(e.sum)}`;
+const earnLine = e => `${e.rate ? `${EARN_BASIS[e.basis]} ${dec(e.min)} h × ${eur(e.rate)}${e.zu || e.di ? ` = ${eur(e.grund)}` : ""}` : ""}${e.zu ? `, plus ${zuLbl(e.zu)} ${eur(e.zu.sum)}` : ""}${e.di ? `${e.rate ? ", plus " : ""}${diLbl(e.di)} ${eur(e.di.sum)}` : ""} = ${eur(e.sum)}`;
 const kpDefault = () => Math.max(1, Math.min(120, Math.round(Number(S.settings.kpMin) || 10)));
 const kpSum = r => (r.kp || []).reduce((a, k) => a + (Number(k.min) || 0), 0);
 /* ---------- Berechnung ---------- */
@@ -935,7 +961,7 @@ const isFlex = () => S.settings.modell === "woche";
 const nurStd = () => S.settings.erfassung === "stunden";
 /* Funktionen im Profil ein-/ausblendbar (Standard: alles an). Ausblenden löscht keine Daten. */
 const FUNKTIONEN = { baust: "Baustellen (offene Arbeiten)", fotos: "Fotos pro Tag", mittag: "Mittagspause stempeln", kaffee: "Kaffeepause", betrieb: "Betrieb einstempeln", kunden: "Kunden", km: "Kilometer", projekt: "Projekt / Kostenstelle", verdienst: "Verdienst im Monat" };
-const APP_VER = "5.6";
+const APP_VER = "5.7";
 const on = k => (S.settings.zeigen || {})[k] !== false;
 /* "8", "7,5", "7.25", "7:30" → Minuten (null wenn ungültig) */
 function parseStd(v) {
@@ -1344,7 +1370,7 @@ function viewMonat() {
     if (c.incomplete) tags.push(`<span class="chip k-warn">Stempelung unvollständig</span>`);
     if (c.missing) tags.push(`<span class="chip k-red">Keine Zeiten</span>`);
     if (Number(c.rec.km)) tags.push(`<span class="chip">${esc(c.rec.km)} km</span>`);
-    if (on("verdienst") && c.worked > 0) { const z = dayZu(ds, c.rec); if (z.pct) tags.push(`<span class="chip k-green">+${pctTxt(z.pct)}</span>`); }
+    if (on("verdienst") && c.worked > 0) { const z = dayZu(ds, c.rec); if (z.pct) tags.push(`<span class="chip k-green">+${pctTxt(z.pct)}</span>`); if (diRate() && dayDi(ds, c.rec).on) tags.push(`<span class="chip k-green">Diäten</span>`); }
     const times = dayTimes(c);
     const right = (c.counted || ds === today) && (c.soll || c.ist)
       ? `<b>${hm(c.ist)}</b><small class="${c.saldo > 0 ? "pos" : c.saldo < 0 ? "neg" : ""}">${hmSigned(c.saldo)}</small>`
@@ -1409,12 +1435,15 @@ function viewMonat() {
       <div class="field"><label for="m-zsa">Zuschlag Samstag %</label><input id="m-zsa" inputmode="decimal" autocomplete="off" placeholder="0" value="${esc(String(zuSa()).replace(".", ","))}"></div>
     </div>
     <p class="hint" style="margin:-4px 0 10px">Gilt für die gestempelte Arbeitszeit an diesen Tagen. Für einzelne Tage kannst du im Tag einen eigenen Zuschlag wählen.</p>
+    <div class="field"><label for="m-di">Diäten pro Stunde an Tagen ohne Sollzeit (€)</label><input id="m-di" inputmode="decimal" autocomplete="off" placeholder="z. B. 2,35" value="${esc(String(S.settings.diaet || "").replace(".", ","))}"></div>
+    <p class="hint" style="margin:-4px 0 10px">Für jede Arbeitsstunde an Tagen, an denen du laut Arbeitszeit nicht arbeiten musst (z. B. Freitag/Samstag mit 0 h Soll, Sonntag, Feiertag). Wird am Monatsende dazugerechnet. Im Tag kannst du Diäten auch einzeln ein- oder ausschalten.</p>
     <div class="field"><label for="m-bn">Betrag ist</label><select id="m-bn"><option value="netto" ${bn() === "netto" ? "selected" : ""}>Netto (was ausbezahlt wird)</option><option value="brutto" ${bn() === "brutto" ? "selected" : ""}>Brutto (vor Abzügen)</option></select></div>
     <div class="earn-out" id="earn-out">${earnOut(e)}</div>
   </section>`; })()}`;
 }
 function earnOut(e) {
-  return e.rate ? `<span>${dec(e.min)} h × ${mny(eur(e.rate))}${e.zu ? ` = ${mny(eur(e.grund))}` : ""}</span>${e.zu ? `<span>+ ${esc(zuLbl(e.zu))}: ${mny(eur(e.zu.sum))}</span><small class="zu-days">${e.zu.days.map(d => `${fmtShort(d.ds)} ${hm(d.min)} h +${pctTxt(d.pct)}`).join(" · ")}</small>` : ""}<b>${mny(eur(e.sum))}</b><small>${e.seit ? `Überstunden seit der letzten Auszahlung, gezählt ab ${fmtShort(e.seit)} ${e.seit.slice(0, 4)}${e.uebertrag ? `, davon ${hmSigned(e.uebertrag)} h Übertrag aus dem Vormonat` : ""}` : EARN_HINT[e.basis]}. ${bn() === "netto" ? "Netto, wie ausbezahlt" : "Brutto, vor Steuern und Abgaben"}. Zählt Tage bis heute.</small>`
+  const diOut = e.di ? `<span>+ ${esc(diLbl(e.di))}: ${mny(eur(e.di.sum))}</span><small class="zu-days">${e.di.days.map(d => `${fmtShort(d.ds)} ${hm(d.min)} h`).join(" · ")}</small>` : "";
+  return e.rate || e.di ? `${e.rate ? `<span>${dec(e.min)} h × ${mny(eur(e.rate))}${e.zu || e.di ? ` = ${mny(eur(e.grund))}` : ""}</span>` : ""}${e.zu ? `<span>+ ${esc(zuLbl(e.zu))}: ${mny(eur(e.zu.sum))}</span><small class="zu-days">${e.zu.days.map(d => `${fmtShort(d.ds)} ${hm(d.min)} h +${pctTxt(d.pct)}`).join(" · ")}</small>` : ""}${diOut}<b>${mny(eur(e.sum))}</b><small>${e.seit ? `Überstunden seit der letzten Auszahlung, gezählt ab ${fmtShort(e.seit)} ${e.seit.slice(0, 4)}${e.uebertrag ? `, davon ${hmSigned(e.uebertrag)} h Übertrag aus dem Vormonat` : ""}` : EARN_HINT[e.basis]}. ${bn() === "netto" ? "Netto, wie ausbezahlt" : "Brutto, vor Steuern und Abgaben"}. Zählt Tage bis heute.</small>`
     : `<small>Trag einen Betrag pro Stunde ein, dann wird der Gesamtbetrag für den Monat ausgerechnet.</small>`;
 }
 // Kundentabelle: Zeitfelder ohne Uhr-Symbol (Platz). Ein Tipp öffnet deshalb selbst die Zeitauswahl,
@@ -1436,6 +1465,11 @@ document.addEventListener("input", e => {
 });
 document.addEventListener("input", e => {
   if (e.target.id === "m-bn") { S.settings.betragArt = e.target.value; saveSettings(); toast(`Beträge werden jetzt als ${bn()} beschriftet.`); return; }
+  if (e.target.id === "m-di") {
+    S.settings.diaet = e.target.value.trim().replace(/[^\d,.]/g, "").replace(",", ".");
+    $("earn-out").innerHTML = earnOut(earn(monthStats(viewMonth)));
+    clearTimeout(window.__rateT); window.__rateT = setTimeout(saveSettings, 600); return;
+  }
   if (e.target.id === "m-zsf" || e.target.id === "m-zsa") {
     const v = e.target.value.trim().replace(/[^\d,.]/g, "").replace(",", ".");
     S.settings[e.target.id === "m-zsf" ? "zuSoFei" : "zuSa"] = v === "" ? (e.target.id === "m-zsf" ? "0" : "") : v;
@@ -1471,7 +1505,7 @@ function yearStats(year) {
   return { y, months, orte: Object.entries(orte).sort((a, b) => b[1].min - a[1].min), kunden: Object.values(kunden).sort((a, b) => b.min - a.min) };
 }
 function viewJahr() {
-  const Y = yearStats(viewYear), y = Y.y, hasRate = Y.months.some(m => m.e.rate);
+  const Y = yearStats(viewYear), y = Y.y, hasRate = Y.months.some(m => m.e.rate || m.e.di);
   const first = +S.settings.startDate.slice(0, 4), cur = +todayDs().slice(0, 4);
   return `
   <div class="month-nav">
@@ -1516,8 +1550,8 @@ function buildYearCsv(year) {
   const L = arr => lines.push(arr.map(csvCell).join(";"));
   L(["Jahresübersicht", year]); L(["Name", s.name]); L(["Personalnummer", s.persnr]); L(["Firma / Abteilung", s.firma]); L(["Erstellt am", new Date().toLocaleString("de-AT")]);
   L([]); L(["Monate"]); L(["Monat", "Arbeitstage", "Arbeitszeit (h)", "Ist (h)", "Soll (h)", "Saldo (h)", "Urlaub (Tage)", "Krankenstand (Tage)", "Kunden (h)", "Kilometer", `Verdienst ${bn()} (EUR)`, "Abgeschlossen"]);
-  for (const m of Y.months) L([monthName(m.mk, s.region), m.t.workdays, dec(m.t.worked), dec(m.t.ist), dec(m.t.soll), dec(m.t.saldo), String(m.t.urlaub).replace(".", ","), m.t.krank, dec(m.kdMin), String(m.t.km).replace(".", ","), m.e.rate ? dec2(m.e.sum) : "", m.closed ? fmtDate(m.closed.at) : ""]);
-  L(["Summe", Y.y.workdays, dec(Y.y.worked), dec(Y.y.ist), dec(Y.y.soll), dec(Y.y.saldo), String(Y.y.urlaub).replace(".", ","), Y.y.krank, dec(Y.y.kdMin), String(Y.y.km).replace(".", ","), Y.months.some(m => m.e.rate) ? dec2(Y.y.verdienst) : "", ""]);
+  for (const m of Y.months) L([monthName(m.mk, s.region), m.t.workdays, dec(m.t.worked), dec(m.t.ist), dec(m.t.soll), dec(m.t.saldo), String(m.t.urlaub).replace(".", ","), m.t.krank, dec(m.kdMin), String(m.t.km).replace(".", ","), m.e.rate || m.e.di ? dec2(m.e.sum) : "", m.closed ? fmtDate(m.closed.at) : ""]);
+  L(["Summe", Y.y.workdays, dec(Y.y.worked), dec(Y.y.ist), dec(Y.y.soll), dec(Y.y.saldo), String(Y.y.urlaub).replace(".", ","), Y.y.krank, dec(Y.y.kdMin), String(Y.y.km).replace(".", ","), Y.months.some(m => m.e.rate || m.e.di) ? dec2(Y.y.verdienst) : "", ""]);
   if (Y.orte.length) { L([]); L(["Arbeitsorte"]); L(["Ort", "Tage", "Stunden (h)"]); for (const [o, v] of Y.orte) L([o, v.tage, dec(v.min)]); }
   if (Y.kunden.length) { L([]); L(["Kunden"]); L(["Kunde", "Einsätze", "Stunden (h)", "Erster Einsatz", "Letzter Einsatz"]); for (const k of Y.kunden) L([k.name, k.n, dec(k.min), fmtShort(k.first), fmtShort(k.last)]); }
   L([]); L(["Alle Arbeitstage"]); L(["Datum", "Wochentag", "Art", "Arbeitsort", "Beginn", "Ende", "Arbeitszeit (h)", "Kunden", "Projekt / Kostenstelle", "Notiz"]);
@@ -1870,6 +1904,10 @@ function renderEditor(err) {
         return `<div class="field"><label for="e-zu">Zuschlag an diesem Tag</label><select id="e-zu" data-f="zu">
           <option value="" ${cur == null ? "selected" : ""}>Automatisch${a.pct ? ` (${a.grund} +${pctTxt(a.pct)})` : " (kein Zuschlag)"}</option>
           ${opts.sort((x, y) => x - y).map(p => `<option value="${p}" ${cur === p ? "selected" : ""}>${p ? `+${pctTxt(p)}` : "Kein Zuschlag (0 %)"}</option>`).join("")}</select></div>`; })() : ""}
+      ${diRate() || rec.di ? (() => { const a = dayDi(ds, { ...rec, di: null }).on;
+        return `<div class="field"><label for="e-di">Diäten an diesem Tag</label><select id="e-di" data-f="di">
+          <option value="" ${!rec.di ? "selected" : ""}>Automatisch (${a ? `ja, ${eur(diRate())}/h` : "nein, Soll-Arbeitstag"})</option>
+          <option value="ja" ${rec.di === "ja" ? "selected" : ""}>Ja, Diäten zahlen</option><option value="nein" ${rec.di === "nein" ? "selected" : ""}>Nein, keine Diäten</option></select></div>`; })() : ""}
       <div class="field"><label for="e-note">Notiz</label><textarea id="e-note" data-f="note" placeholder="z. B. Baustelle Linz, Überstunden angeordnet von …">${esc(rec.note || "")}</textarea></div>
       <label class="check"><input type="checkbox" id="e-beleg" data-f="beleg" ${rec.beleg ? "checked" : ""}> Bestätigung / Beleg vorhanden${K.beleg ? " (Krankmeldung, Arztbestätigung …)" : ""}</label>
       ${err ? `<div class="err">${esc(err)}</div>` : ""}
@@ -2648,7 +2686,7 @@ function dayRemark(c) {
   else if (c.hol) out.push(c.hol);
   for (const a of r.abs || []) out.push(`${(PARTIAL[a.type] || {}).label || a.type} ${a.from}–${a.to}`);
   if (c.kp) out.push(`Kaffee ${c.kp} Min.`);
-  if (on("verdienst") && c.counted && c.worked > 0) { const z = dayZu(c.ds, r); if (z.pct) out.push(`Zuschlag +${pctTxt(z.pct)}`); }
+  if (on("verdienst") && c.counted && c.worked > 0) { const z = dayZu(c.ds, r); if (z.pct) out.push(`Zuschlag +${pctTxt(z.pct)}`); if (diRate() && dayDi(c.ds, r).on) out.push("Diäten"); }
   if (c.incomplete) out.push("Stempelung unvollständig");
   if (c.missing) out.push("keine Zeiten");
   return out.join(", ");
@@ -2704,9 +2742,8 @@ function buildNachweis(mk) {
       <tr><td>Soll-Stunden</td><td>${hm(t.soll)} h</td><td class="dec">${dec(t.soll)} h</td></tr>
       <tr><td>Ist-Stunden (inkl. Urlaub, Krankenstand, Feiertag)</td><td>${hm(t.ist)} h</td><td class="dec">${dec(t.ist)} h</td></tr>
       <tr class="big"><td>${t.saldo >= 0 ? "Überstunden" : "Minusstunden"} in diesem Monat</td><td>${hmSigned(t.saldo)} h</td><td class="dec">${dec(t.saldo)} h</td></tr>
-      ${(() => { const p = uePay(t); if (!p) return ""; const uo = p.uo, base = `Auszahlung bei ${eur(ueRate)} pro Überstunde (${bn()})${uo.seit ? `, offene ${hm(uo.min)} h seit ${fmtShort(uo.seit)}` : ""}`;
-        return !p.zu ? `<tr class="pay"><td>${base}</td><td colspan="2">${eur(p.base)}</td></tr>`
-          : `${p.base ? `<tr><td>${base}</td><td colspan="2">${eur(p.base)}</td></tr>` : ""}<tr><td>${esc(zuLbl(p.zu))} (${eur(ueRate)} pro Stunde)</td><td colspan="2">${eur(p.zu.sum)}</td></tr><tr class="pay"><td>Auszahlung gesamt (${bn()})</td><td colspan="2">${eur(p.total)}</td></tr>`; })()}
+      ${(() => { const p = uePay(t); if (!p) return "";
+        return `${p.lines.length > 1 ? p.lines.map(x => `<tr><td>${esc(x.l)}</td><td colspan="2">${eur(x.v)}</td></tr>`).join("") : ""}<tr class="pay"><td>${esc(p.totalLbl)}</td><td colspan="2">${eur(p.total)}</td></tr>`; })()}
       <tr><td>Übertrag aus Vormonat</td><td>${hmSigned(ub)} h</td><td class="dec">${dec(ub)} h</td></tr>
       ${monthAuszahlungen(mk).map(a => `<tr><td>Ausbezahlt, Zeitkonto ab ${fmtShort(a.ds)} neu</td><td>${hmSigned(-a.paid)} h</td><td class="dec">${dec(-a.paid)} h</td></tr>`).join("")}
       <tr><td>Zeitkonto am Monatsende</td><td>${hmSigned(totalSaldo(lastDayOf(mk)))} h</td><td class="dec">${dec(totalSaldo(lastDayOf(mk)))} h</td></tr>
@@ -2779,7 +2816,7 @@ function nachweisPng(mk) {
   if (isFlex()) { g.font = F(400, 14); g.fillStyle = GRAY; g.fillText(fit(flexNote(), R - L), L, y + 8); y += 22; }
   tableHead();
   // Zeilenhöhe so wählen, dass alles auf eine Seite passt (bei vielen Kunden enger), sonst Seitenumbruch
-  const kdN = days.map(ds => nwKunden(calc(ds), ds).length * 2), sumNeed = (6 + monthAuszahlungen(mk).length + (uePay(monthStats(mk)) && uePay(monthStats(mk)).zu ? 2 : 0)) * 28 + 38 + 30 + 150;
+  const kdN = days.map(ds => nwKunden(calc(ds), ds).length * 2), sumNeed = (6 + monthAuszahlungen(mk).length + ((uePay(monthStats(mk)) || { lines: [] }).lines.length > 1 ? uePay(monthStats(mk)).lines.length : 0)) * 28 + 38 + 30 + 150;
   let RH = 30, LH = 19;
   for (const [rh0, lh0] of [[30, 19], [28, 17], [26, 16], [24, 15]]) { RH = rh0; LH = lh0; if (y + kdN.reduce((a, n) => a + Math.max(rh0, 9 + n * lh0), 0) + rh0 + 30 + sumNeed <= H - 20) break; }
   const kfs = LH >= 19 ? 14.5 : LH >= 17 ? 13.5 : 13, nfs = RH >= 30 ? 16 : 15;
@@ -2807,11 +2844,10 @@ function nachweisPng(mk) {
   line("Soll-Stunden", hm(t.soll) + " h", dec(t.soll) + " h");
   line("Ist-Stunden (inkl. Urlaub, Krankenstand, Feiertag)", hm(t.ist) + " h", dec(t.ist) + " h");
   line(t.saldo >= 0 ? "Überstunden in diesem Monat" : "Minusstunden in diesem Monat", hmSigned(t.saldo) + " h", dec(t.saldo) + " h", true);
-  const ueRate = rateNum("ueber"), uo = ueberOffen(t), pay = uePay(t); if (pay) {
-    const bl = `Auszahlung bei ${eur(ueRate)} pro Überstunde (${bn()})${uo.seit ? `, offene ${hm(uo.min)} h seit ${fmtShort(uo.seit)}` : ""}`;
-    if (pay.zu) { g.font = F(400, 17); if (pay.base) line(fit(bl, 600), "", eur(pay.base)); line(fit(`${zuLbl(pay.zu)} (${eur(ueRate)}/h)`, 600), "", eur(pay.zu.sum)); }
+  const pay = uePay(t); if (pay) {
+    if (pay.lines.length > 1) { g.font = F(400, 17); for (const x of pay.lines) line(fit(x.l, 600), "", eur(x.v)); }
     // Endbetrag hervorgehoben: grün, fett, hellgrün hinterlegt
-    const lbl = pay.zu ? `Auszahlung gesamt (${bn()})` : bl, amt = eur(pay.total);
+    const lbl = pay.totalLbl, amt = eur(pay.total);
     y += 8; g.fillStyle = "#E3F2EC"; g.fillRect(L - 8, y - 22, 800, 44); g.fillStyle = GREEN; g.fillRect(L - 8, y - 22, 5, 44);
     g.textAlign = "left"; g.font = F(800, 19); g.fillText(fit(lbl, 520), L + 6, y); g.textAlign = "right"; g.font = F(800, 26); g.fillText(amt, L + 780, y); y += 48;
   }
@@ -2969,10 +3005,12 @@ function buildXlsx(mk) {
   const ueRate = rateNum("ueber");
   const uo = ueberOffen(t);
   const pay = uePay(t);
-  if (pay && pay.zu) {
+  if (pay && (pay.zu || pay.di)) {
+    const p0 = rows.length + 1;
     if (pay.base) rows.push([`Auszahlung offene Überstunden ${dec(uo.min)} h${uo.seit ? ` seit ${fmtShort(uo.seit)}` : ""} (${bn()}, ${dec2(ueRate)} € pro Stunde)`, null, null, null, null, { n: pay.base, s: 4 }]);
-    rows.push([`${zuLbl(pay.zu)} (${dec2(ueRate)} € pro Stunde)`, null, null, null, null, { n: pay.zu.sum, s: 4 }]);
-    rows.push([{ t: `Auszahlung gesamt (${bn()})`, s: 5 }, null, null, null, null, { f: `F${rows.length - (pay.base ? 1 : 0)}+F${rows.length}`.replace(/^F(\d+)\+F\1$/, "F$1"), v: pay.total, s: 4 }]);
+    if (pay.zu) rows.push([`${zuLbl(pay.zu)} (${dec2(ueRate)} € pro Stunde)`, null, null, null, null, { n: pay.zu.sum, s: 4 }]);
+    if (pay.di) rows.push([`Diäten ${dec(pay.di.min)} h an Tagen ohne Sollzeit (${dec2(pay.di.rate)} € pro Stunde)`, null, null, null, null, { n: pay.di.sum, s: 4 }]);
+    rows.push([{ t: pay.lines.length > 1 ? `Auszahlung gesamt (${bn()})` : (pay.di ? "Diäten gesamt" : `Auszahlung gesamt (${bn()})`), s: 5 }, null, null, null, null, { f: `SUM(F${p0}:F${rows.length})`, v: pay.total, s: 4 }]);
   } else if (ueRate && uo.min > 0) rows.push(uo.seit
     ? [`Auszahlung offene Überstunden ${dec(uo.min)} h${uo.seit ? ` seit ${fmtShort(uo.seit)}` : ""} (${bn()}, ${dec2(ueRate)} € pro Stunde)`, null, null, null, null, { n: Math.round(H(uo.min) * ueRate * 100) / 100, s: 4 }]
     : [`Auszahlung Überstunden (${bn()}, ${dec2(ueRate)} € pro Stunde)`, null, null, null, null, { f: `ROUND(F${uRow}*${ueRate},2)`, v: Math.round(H(t.saldo) * ueRate * 100) / 100, s: 4 }]);
@@ -3036,7 +3074,7 @@ function buildCsv(mk) {
   L(["Zeitausgleich (Tage)", t.za]); L(["Unbezahlter Urlaub (Tage)", t.unbezahlt]);
   L(["Arztbesuche (Anzahl)", t.arztN]); L(["Arztbesuche (h)", dec(t.arzt)]); L(["Kaffeepausen (Anzahl)", t.kpN]); L(["Kaffeepausen (h)", dec(t.kp), S.settings.kpAbzug !== false ? "von Arbeitszeit abgezogen" : "als Arbeitszeit gezählt"]); L(["Kilometer gesamt", String(t.km).replace(".", ",")]);
   const ea = earn(t);
-  if (ea.rate) { L([]); L([`Verdienst (${bn()})`]); L(["Stunden (h)", dec(ea.min), EARN_BASIS[ea.basis]]); L(["Betrag pro Stunde (EUR)", dec2(ea.rate)]); if (ea.zu) { L(["Grundbetrag (EUR)", dec2(ea.grund)]); L(["Zuschlag (EUR)", dec2(ea.zu.sum), zuLbl(ea.zu)]); for (const d of ea.zu.days) L([fmtDate(parseDs(d.ds)), dec(d.min), `+${pctTxt(d.pct)} ${d.grund}`]); } L(["Gesamtbetrag (EUR)", dec2(ea.sum)]); }
+  if (ea.rate || ea.di) { L([]); L([`Verdienst (${bn()})`]); L(["Stunden (h)", dec(ea.min), EARN_BASIS[ea.basis]]); L(["Betrag pro Stunde (EUR)", dec2(ea.rate)]); if (ea.zu) { L(["Grundbetrag (EUR)", dec2(ea.grund)]); L(["Zuschlag (EUR)", dec2(ea.zu.sum), zuLbl(ea.zu)]); for (const d of ea.zu.days) L([fmtDate(parseDs(d.ds)), dec(d.min), `+${pctTxt(d.pct)} ${d.grund}`]); } if (ea.di) { if (!ea.zu) L(["Grundbetrag (EUR)", dec2(ea.grund)]); L(["Diäten (EUR)", dec2(ea.di.sum), diLbl(ea.di)]); for (const d of ea.di.days) L([fmtDate(parseDs(d.ds)), dec(d.min), "Diäten"]); } L(["Gesamtbetrag (EUR)", dec2(ea.sum)]); }
   const cs = customerStats(mk);
   if (cs.length) {
     L([]); L(["Kundeneinsätze"]);
@@ -3060,7 +3098,7 @@ function buildReport(mk) {
   if (t.unfall) lines.push(`Arbeitsunfall: ${t.unfall} Tage`);
   if (t.km) lines.push(`Dienstfahrten: ${String(t.km).replace(".", ",")} km`);
   const ea = earn(t);
-  if (ea.rate) lines.push("", `Verdienst (${bn()}): ${earnLine(ea)}`);
+  if (ea.rate || ea.di) lines.push("", `Verdienst (${bn()}): ${earnLine(ea)}`);
   const abs = [];
   for (const ds of monthDays(mk)) { const c = calc(ds); if (c.kind !== "arbeit" && c.kind !== "feiertag" && c.soll > 0) abs.push(`${fmtShort(ds)} ${c.K.label}${c.rec.beleg ? " (Beleg)" : ""}`); for (const a of c.rec.abs || []) abs.push(`${fmtShort(ds)} ${(PARTIAL[a.type] || {}).label} ${a.from}–${a.to}`); }
   if (abs.length) lines.push("", "Abwesenheiten:", ...abs.map(x => "• " + x));
