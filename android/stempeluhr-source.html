@@ -643,6 +643,38 @@ async function connect() {
 /* ---------- Kunden ---------- */
 const kdDur = k => (k.from && k.to) ? ((toMin(k.to) - toMin(k.from)) + 1440) % 1440 : 0;
 const kdMin = (k, ds) => k.to ? kdDur(k) : (ds === todayDs() && k.from ? Math.max(0, nowMin() - toMin(k.from)) : 0);
+/* Kernarbeitszeit (v5.8): Zeit eines Kundeneinsatzes außerhalb dieser Fenster zählt als Überstunden beim Kunden
+   (vor Beginn, in den Pausen dazwischen und nach Ende). Leer = keine Kernzeit, Spalte ausgeblendet. */
+const KERN_DEF = "06:30–09:00, 09:15–12:15, 13:00–17:30";
+function parseKern(txt) {
+  const out = [];
+  for (const m of String(txt || "").matchAll(/(\d{1,2})[:.](\d{2})\s*(?:-|–|—|bis)\s*(\d{1,2})[:.](\d{2})/g)) {
+    const a = +m[1] * 60 + +m[2], b = +m[3] * 60 + +m[4];
+    if (+m[1] > 24 || +m[3] > 24 || +m[2] > 59 || +m[4] > 59 || b <= a) return null;
+    out.push([a, b]);
+  }
+  return out.sort((x, y) => x[0] - y[0]);
+}
+const kernTxt = () => S.settings.kernzeit != null ? S.settings.kernzeit : KERN_DEF;
+const kernFenster = () => parseKern(kernTxt()) || [];
+const kernOn = () => kernFenster().length > 0;
+const kernLbl = () => kernFenster().map(([a, b]) => `${hmClock(a)}–${hmClock(b)}`).join(", ");
+const hmClock = m => `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
+// Überstunden eines Einsatzes = Dauer minus Anteil in der Kernzeit; an Tagen ohne Sollzeit wahlweise alles
+function kdUe(k, ds) {
+  const w = kernFenster(); if (!w.length || !k.from) return 0;
+  const dur = kdMin(k, ds); if (!dur) return 0;
+  if (S.settings.kernFrei && sollBase(ds) === 0) return dur;
+  const a = toMin(k.from), b = a + dur; let core = 0;
+  for (const [x, y] of w) for (const o of [0, 1440]) core += Math.max(0, Math.min(b, y + o) - Math.max(a, x + o));
+  return Math.max(0, dur - core);
+}
+const kernNote = () => `Überstunden je Kunde = Einsatzzeit außerhalb der Kernarbeitszeit ${kernLbl()} (davor, in den Pausen dazwischen und danach)${S.settings.kernFrei ? "; an Tagen ohne Sollzeit zählt der ganze Einsatz" : ""}.`;
+function wrapTxt(g, txt, maxW) {
+  const out = []; let ln = "";
+  for (const w of txt.split(" ")) { const t = ln ? ln + " " + w : w; if (g.measureText(t).width > maxW && ln) { out.push(ln); ln = w; } else ln = t; }
+  if (ln) out.push(ln); return out;
+}
 // „Betrieb“ ist ein Einsatz wie ein Kunde (Von–Bis), zählt aber nicht als Kundschaft
 const BETRIEB = "Betrieb";
 const isBetr = k => String(k.name || "").trim().toLowerCase() === "betrieb";
@@ -742,8 +774,8 @@ function customerStats(mk) {
   for (const ds of monthDays(mk)) {
     const r = getRec(ds);
     for (const k of ((r && r.kunden) || []).filter(k => !isBetr(k))) {
-      const key = kKey(k), e = m.get(key) || { key, nr: k.nr || "", name: kCurName(k), min: 0, n: 0 };
-      e.label = kLabel(e); e.min += kdMin(k, ds); e.n++; m.set(key, e);
+      const key = kKey(k), e = m.get(key) || { key, nr: k.nr || "", name: kCurName(k), min: 0, ue: 0, n: 0 };
+      e.label = kLabel(e); e.min += kdMin(k, ds); e.ue += kdUe(k, ds); e.n++; m.set(key, e);
     }
   }
   return [...m.values()].sort((a, b) => b.min - a.min);
@@ -1320,7 +1352,7 @@ function viewMonat() {
       <button class="btn grow" data-act="report">${ICON.copy} Bericht als Text</button>
     </div>
   </section>
-  ${(() => { const cs = customerStats(mk); return cs.length ? `<section class="card"><h2>Kunden im ${MONTHS[+mk.slice(5) - 1]}</h2><dl class="kv">${cs.map(e => `<dt>${esc(e.label)} <small style="color:var(--muted)">· ${e.n} ${e.n === 1 ? "Einsatz" : "Einsätze"}</small></dt><dd>${hm(e.min)} h</dd>`).join("")}</dl></section>` : ""; })()}
+  ${(() => { const cs = customerStats(mk); return cs.length ? `<section class="card"><h2>Kunden im ${MONTHS[+mk.slice(5) - 1]}</h2><dl class="kv">${cs.map(e => `<dt>${esc(e.label)} <small style="color:var(--muted)">· ${e.n} ${e.n === 1 ? "Einsatz" : "Einsätze"}</small></dt><dd>${hm(e.min)} h${kernOn() && e.ue ? `<br><small style="color:var(--muted)">davon Überst. ${hm(e.ue)} h</small>` : ""}</dd>`).join("")}</dl></section>` : ""; })()}
   <section class="days" aria-label="Tage">${rows}</section>
   ${(() => { if (!on("verdienst")) return ""; const e = earn(t); return `<section class="card earn">
     <div class="row"><h2 style="margin:0">Verdienst im ${MONTHS[+mk.slice(5) - 1]}</h2>${moneyEye()}</div>
@@ -1691,6 +1723,9 @@ function viewProfil() {
       <label class="check"><input type="checkbox" id="p-pause" ${s.pauseHinweis ? "checked" : ""}> Hinweis bei fehlender Pause (über 6 Std.)</label>
       <div class="field"><label for="p-kp">Kaffeepause Standard (Minuten)</label><input type="number" inputmode="numeric" min="1" max="120" id="p-kp" value="${kpDefault()}"></div>
       <label class="check"><input type="checkbox" id="p-kpab" ${s.kpAbzug !== false ? "checked" : ""}> Kaffeepause von der Arbeitszeit abziehen</label>
+      <div class="field"><label for="p-kern">Kernarbeitszeit (für Überstunden je Kunde)</label><input id="p-kern" inputmode="numbers-and-punctuation" value="${esc(kernTxt())}" placeholder="z. B. ${KERN_DEF}"></div>
+      <p class="sub" style="margin-top:-4px">Was ein Kundeneinsatz vor, zwischen oder nach diesen Zeiten dauert, steht in der Stundenaufzeichnung bei „Summe je Kunde“ als Überstunden. Feld leer lassen = keine Überstunden-Spalte.</p>
+      <label class="check"><input type="checkbox" id="p-kernfrei" ${s.kernFrei ? "checked" : ""}> An Tagen ohne Sollzeit (z. B. Fr, Sa, Sonn- und Feiertag) zählt der ganze Einsatz als Überstunden</label>
       <div id="p-err" class="err" hidden></div>
       <button class="btn primary" type="submit">Speichern</button>
     </form>
@@ -2609,8 +2644,10 @@ function buildNachweisKunden(mk) {
   <tbody>${ks.map(k => { const d = parseDs(k.ds); return `<tr><td>${pad(d.getDate())}.${pad(d.getMonth() + 1)}.</td><td>${WD[d.getDay()]}</td><td>${esc(k.nr)}</td><td class="kn">${esc(k.name)}</td><td>${esc(k.from)}</td><td>${esc(k.to)}</td><td><b>${k.min ? hm(k.min) : ""}</b></td><td class="bem">${esc(k.note)}</td></tr>`; }).join("")}</tbody>
   <tfoot><tr><td colspan="6">Summe ${ks.length} Einsätze</td><td>${hm(tot)}</td><td></td></tr></tfoot></table>
   <h2 class="nw-h2">Summe je Kunde</h2>
-  <table class="nw-t nw-ks"><thead><tr><th>Kd.-Nr.</th><th>Kunde</th><th>Einsätze</th><th>Stunden</th><th>Dezimal</th></tr></thead>
-  <tbody>${cs.map(e => `<tr><td>${esc(e.nr)}</td><td class="kn">${esc(e.name)}</td><td>${e.n}</td><td><b>${hm(e.min)}</b></td><td>${dec(e.min)}</td></tr>`).join("")}</tbody></table>
+  <table class="nw-t nw-ks"><thead><tr><th>Kd.-Nr.</th><th>Kunde</th><th>Einsätze</th><th>Stunden</th><th>Dezimal</th>${kernOn() ? `<th>Über&shy;stunden</th><th>Dezimal</th>` : ""}</tr></thead>
+  <tbody>${cs.map(e => `<tr><td>${esc(e.nr)}</td><td class="kn">${esc(e.name)}</td><td>${e.n}</td><td><b>${hm(e.min)}</b></td><td>${dec(e.min)}</td>${kernOn() ? `<td class="ue"><b>${e.ue ? hm(e.ue) : "–"}</b></td><td>${e.ue ? dec(e.ue) : ""}</td>` : ""}</tr>`).join("")}</tbody>
+  ${kernOn() ? `<tfoot><tr><td colspan="2">Summe</td><td>${cs.reduce((a, e) => a + e.n, 0)}</td><td>${hm(cs.reduce((a, e) => a + e.min, 0))}</td><td>${dec(cs.reduce((a, e) => a + e.min, 0))}</td><td>${hm(cs.reduce((a, e) => a + e.ue, 0))}</td><td>${dec(cs.reduce((a, e) => a + e.ue, 0))}</td></tr></tfoot>` : ""}</table>
+  ${kernOn() ? `<p class="small">${esc(kernNote())}</p>` : ""}
 </div>`;
 }
 function buildNachweis(mk) {
@@ -2785,7 +2822,7 @@ function nachweisPng(mk) {
     }
     pgx.fillStyle = "#111"; pgx.fillRect(L, yy, R - L, 2); pgx.font = F(700, 16);
     kcell(`Summe ${ks.length} Einsätze`, 0, yy + KR / 2 + 2); kcell(hm(ks.reduce((a, k) => a + k.min, 0)), 6, yy + KR / 2 + 2); yy += KR + 30;
-    const sc = [["Kd.-Nr.", L + 4, "l"], ["Kunde", L + 90, "l"], ["Einsätze", L + 470, "r"], ["Stunden", L + 580, "r"], ["Dezimal", L + 690, "r"]];
+    const ko = kernOn(), sc = [["Kd.-Nr.", L + 4, "l"], ["Kunde", L + 90, "l"], ["Einsätze", L + 470, "r"], ["Stunden", L + 580, "r"], ["Dezimal", L + 690, "r"], ...(ko ? [["Überstunden", L + 850, "r"], ["Dezimal", L + 960, "r"]] : [])];
     if (yy + 40 + 30 + KR * Math.min(cs.length, 3) > H - 70) newPage();
     pgx.font = F(700, 20); pgx.textAlign = "left"; pgx.fillStyle = "#111"; pgx.fillText("Summe je Kunde", L, yy + 10); yy += 30; head(sc);
     for (const e of cs) {
@@ -2793,7 +2830,17 @@ function nachweisPng(mk) {
       const m = yy + KR / 2, cell2 = (txt, i, bold) => { const [, x, a] = sc[i]; pgx.font = F(bold ? 700 : 400, 16); pgx.textAlign = a === "r" ? "right" : "left"; pgx.fillStyle = "#111"; pgx.fillText(txt, x, m); };
       pgx.fillStyle = "#DDD"; pgx.fillRect(L, yy + KR - 1, R - L, 1);
       cell2(e.nr, 0); pgx.font = F(700, 16); cell2(kfit(e.name, 360), 1, true); cell2(String(e.n), 2); cell2(hm(e.min), 3, true); cell2(dec(e.min), 4);
+      if (ko) { cell2(e.ue ? hm(e.ue) : "–", 5, true); cell2(e.ue ? dec(e.ue) : "", 6); }
       yy += KR;
+    }
+    if (ko) {
+      if (yy + KR + 40 > H - 70) newPage();
+      const sm = cs.reduce((a, e) => a + e.min, 0), su = cs.reduce((a, e) => a + e.ue, 0), m = yy + KR / 2 + 2;
+      pgx.fillStyle = "#111"; pgx.fillRect(L, yy, R - L, 2);
+      const c3 = (txt, i) => { const [, x, a] = sc[i]; pgx.font = F(700, 16); pgx.textAlign = a === "r" ? "right" : "left"; pgx.fillStyle = "#111"; pgx.fillText(txt, x, m); };
+      c3("Summe", 0); c3(String(cs.reduce((a, e) => a + e.n, 0)), 2); c3(hm(sm), 3); c3(dec(sm), 4); c3(hm(su), 5); c3(dec(su), 6);
+      yy += KR + 8; pgx.font = F(400, 13.5); pgx.textAlign = "left"; pgx.fillStyle = GRAY;
+      for (const ln of wrapTxt(pgx, kernNote(), R - L)) { pgx.fillText(ln, L, yy + 8); yy += 20; }
     }
   }
   return Promise.all(pages.map(c => new Promise(res => c.toBlob(b => res(b), "image/png"))));
@@ -2921,8 +2968,9 @@ function buildXlsx(mk) {
   for (const ds of monthDays(mk)) { const r = getRec(ds), d = parseDs(ds); for (const k of (r && r.kunden) || []) kr.push([`${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`, WD[d.getDay()], k.nr && /^\d{1,15}$/.test(k.nr) && !k.nr.startsWith("0") ? { n: +k.nr, s: 0 } : (k.nr || ""), k.name, tm(k.from), tm(k.to), { n: H(kdMin(k, ds)), s: 3 }, k.note || ""]); }
   if (kr.length >= kFirst) {
     kr.push([{ t: "Summe", s: 5 }, null, null, null, null, null, { f: `SUM(G${kFirst}:G${kr.length})`, v: H(customerStats(mk).reduce((a, e) => a + e.min, 0) + t.betr), s: 4 }]);
-    kr.push([], [{ t: "Je Kunde", s: 5 }], ["Kd.-Nr.", "Kunde", "Einsätze", "Stunden (h)"].map(x => ({ t: x, s: 1 })));
-    for (const e of customerStats(mk)) kr.push([e.nr || "", e.name, { n: e.n, s: 0 }, { n: H(e.min), s: 3 }]);
+    kr.push([], [{ t: "Je Kunde", s: 5 }], ["Kd.-Nr.", "Kunde", "Einsätze", "Stunden (h)", ...(kernOn() ? ["Überstunden (h)"] : [])].map(x => ({ t: x, s: 1 })));
+    for (const e of customerStats(mk)) kr.push([e.nr || "", e.name, { n: e.n, s: 0 }, { n: H(e.min), s: 3 }, ...(kernOn() ? [{ n: H(e.ue), s: 3 }] : [])]);
+    if (kernOn()) kr.push([kernNote()]);
     const mats = customerStats(mk).filter(e => matOf(e.label));
     if (mats.length) { kr.push([], [{ t: "Material fürs nächste Mal", s: 5 }]); for (const e of mats) for (const x of matOf(e.label).split("\n")) kr.push([e.nr || "", e.name, x]); }
     sheets.push(["Kunden", sheetXml(kr, [12, 5, 9, 24, 8, 8, 10, 40], 3)]);
@@ -2980,8 +3028,9 @@ function buildCsv(mk) {
     for (const ds of monthDays(mk)) { const r = getRec(ds), d = parseDs(ds); for (const k of (r && r.kunden) || []) L([`${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`, WD_LONG[d.getDay()], k.nr || "", k.name, k.from, k.to || "", dec(kdMin(k, ds)), k.note || ""]); }
     const mats = cs.filter(e => matOf(e.label));
     if (mats.length) { L([]); L(["Materialliste fürs nächste Mal"]); L(["Kd.-Nr.", "Kunde", "Material"]); for (const e of mats) for (const x of matOf(e.label).split("\n")) L([e.nr || "", e.name, x]); }
-    L([]); L(["Summe je Kunde"]); L(["Kd.-Nr.", "Kunde", "Einsätze", "Stunden (h)"]);
-    for (const e of cs) L([e.nr || "", e.name, e.n, dec(e.min)]);
+    L([]); L(["Summe je Kunde"]); L(["Kd.-Nr.", "Kunde", "Einsätze", "Stunden (h)", ...(kernOn() ? ["Überstunden (h)"] : [])]);
+    for (const e of cs) L([e.nr || "", e.name, e.n, dec(e.min), ...(kernOn() ? [dec(e.ue)] : [])]);
+    if (kernOn()) L([kernNote()]);
   }
   L([]); L(["Unterschrift Mitarbeiter", ""]); L(["Unterschrift Arbeitgeber", ""]);
   return "﻿" + lines.join("\r\n");
@@ -3001,7 +3050,7 @@ function buildReport(mk) {
   for (const ds of monthDays(mk)) { const c = calc(ds); if (c.kind !== "arbeit" && c.kind !== "feiertag" && c.soll > 0) abs.push(`${fmtShort(ds)} ${c.K.label}${c.rec.beleg ? " (Beleg)" : ""}`); for (const a of c.rec.abs || []) abs.push(`${fmtShort(ds)} ${(PARTIAL[a.type] || {}).label} ${a.from}–${a.to}`); }
   if (abs.length) lines.push("", "Abwesenheiten:", ...abs.map(x => "• " + x));
   const cs = customerStats(mk);
-  if (cs.length) lines.push("", "Kunden:", ...cs.map(e => `• ${e.label}: ${hm(e.min)} h (${e.n} ${e.n === 1 ? "Einsatz" : "Einsätze"})`));
+  if (cs.length) lines.push("", "Kunden:", ...cs.map(e => `• ${e.label}: ${hm(e.min)} h (${e.n} ${e.n === 1 ? "Einsatz" : "Einsätze"})${kernOn() && e.ue ? `, davon ${hm(e.ue)} h Überstunden` : ""}`));
   const mats = cs.filter(e => matOf(e.label));
   if (mats.length) lines.push("", "Material fürs nächste Mal:", ...mats.map(e => `• ${e.label}: ${matOf(e.label).split("\n").join(", ")}`));
   return lines.filter((x, i, a) => !(x === "" && a[i - 1] === "")).join("\n");
@@ -3352,6 +3401,9 @@ document.addEventListener("submit", e => {
     s.urlaubTage = Number($("p-urlaub").value) || 0; s.urlaubRest = Number($("p-rest").value) || 0;
     s.startSaldo = saldo; s.startDate = $("p-start").value || s.startDate; s.region = $("p-region").value; s.pauseHinweis = $("p-pause").checked;
     s.kpMin = Math.max(1, Math.min(120, Math.round(Number($("p-kp").value) || 10))); s.kpAbzug = $("p-kpab").checked;
+    const kernIn = $("p-kern").value.trim(), kernP = parseKern(kernIn);
+    if (kernIn && (!kernP || !kernP.length)) { errEl.textContent = "Kernarbeitszeit bitte so eingeben: 06:30–09:00, 09:15–12:15, 13:00–17:30"; errEl.hidden = false; return; }
+    s.kernzeit = kernIn ? kernP.map(([a, b]) => `${hmClock(a)}–${hmClock(b)}`).join(", ") : ""; s.kernFrei = $("p-kernfrei").checked;
     saveSettings(); toast("Profil gespeichert."); render();
   }
 });
