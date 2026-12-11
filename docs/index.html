@@ -763,15 +763,66 @@ const kernOn = () => kernFenster().length > 0;
 const kernLbl = () => kernFenster().map(([a, b]) => `${hmClock(a)}–${hmClock(b)}`).join(", ");
 const hmClock = m => `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
 // Überstunden eines Einsatzes = Dauer minus Anteil in der Kernzeit; an Tagen ohne Sollzeit wahlweise alles
-function kdUe(k, ds) {
-  const w = kernFenster(); if (!w.length || !k.from) return 0;
-  const dur = kdMin(k, ds); if (!dur) return 0;
-  if (S.settings.kernFrei && sollBase(ds) === 0) return dur;
-  const a = toMin(k.from), b = a + dur; let core = 0;
-  for (const [x, y] of w) for (const o of [0, 1440]) core += Math.max(0, Math.min(b, y + o) - Math.max(a, x + o));
-  return Math.max(0, dur - core);
+// Pausen des Tages (Mittag gestempelt, Kaffeepause mit Uhrzeit) als Zeitfenster; sie sind keine Arbeitszeit
+function dayBreaks(ds) {
+  const r = getRec(ds) || {}, out = [], ls = toMin(r.ls), le = toMin(r.le);
+  if (ls != null && le != null) out.push([ls, le < ls ? le + 1440 : le]);
+  if (S.settings.kpAbzug !== false) for (const k of r.kp || []) { const t = toMin(k.at), m = Number(k.min) || 0; if (t != null && m > 0) out.push([t, t + m]); }
+  return out;
 }
-const kernNote = () => `Überstunden je Kunde = Einsatzzeit außerhalb der Kernarbeitszeit ${kernLbl()} (davor, in den Pausen dazwischen und danach)${S.settings.kernFrei ? "; an Tagen ohne Sollzeit zählt der ganze Einsatz" : ""}.`;
+/* Überstunden je Kunde (v5.9): Die Überstunden des Tages (Ist minus Soll, wie im Zeitkonto) werden ganz auf die
+   Kunden dieses Tages verteilt, nach der Zeit, die beim jeweiligen Kunden außerhalb der Kernzeit gearbeitet wurde.
+   Jeder Kunde bekommt dafür die Zeit bis zum nächsten Kunden (Fahrt zählt zum vorigen), der erste ab Arbeitsbeginn,
+   der letzte bis Arbeitsende. An Tagen ohne Sollzeit laut Profil und an Feiertagen zählt die ganze Zeit.
+   Ergebnis: res[i] passend zu rec.kunden[i]; ohne = Überstunden an Tagen ohne Kunden; minus = Minusstunden des Tages. */
+function dayUeList(ds) {
+  const r = getRec(ds) || {}, ks = r.kunden || [], res = ks.map(() => 0), out = { res, ohne: 0, minus: 0 };
+  if (!kernOn() || (!ks.length && !r.in && r.std == null)) return out;
+  const c = calc(ds); if (!c.counted) return out;
+  const D = c.saldo;
+  if (D < 0) { out.minus = D; return out; }
+  if (!D) return out;
+  const idx = ks.map((_, i) => i).filter(i => !isBetr(ks[i]) && (ks[i].name || ks[i].nr));
+  if (!idx.length) { out.ohne = D; return out; }
+  const w = kernFenster(), core = kernTag(ds), brks = dayBreaks(ds);
+  const aus = (p, q) => { let x = 0; if (core) for (const [a, b] of w) for (const o of [0, 1440]) x += overlap(p, q, a + o, b + o); return Math.max(0, q - p - x); };
+  const arbeitAus = (p, q) => { let u = aus(p, q); for (const [a, b] of brks) for (const o of [0, 1440]) { const p2 = Math.max(p, a + o), q2 = Math.min(q, b + o); if (q2 > p2) u -= aus(p2, q2); } return Math.max(0, u); };
+  const wt = new Map(), timed = idx.filter(i => ks[i].from && kdMin(ks[i], ds) > 0);
+  if (timed.length) {
+    const tIn = toMin(r.in), base = tIn != null ? tIn : Math.min(...timed.map(i => toMin(ks[i].from)));
+    const nm = t => t < base ? t + 1440 : t;
+    timed.sort((a, b) => nm(toMin(ks[a].from)) - nm(toMin(ks[b].from)));
+    const tOut = toMin(r.out), dayEnd = tOut != null ? nm(tOut) : (ds === todayDs() ? nm(nowMin()) : null);
+    timed.forEach((i, j) => {
+      const f = nm(toMin(ks[i].from)), e = f + kdMin(ks[i], ds);
+      const st = j === 0 ? Math.min(base, f) : f;
+      const en = j < timed.length - 1 ? Math.max(e, nm(toMin(ks[timed[j + 1]].from))) : Math.max(e, dayEnd != null ? dayEnd : e);
+      wt.set(i, arbeitAus(st, en));
+    });
+  }
+  let pool = idx.filter(i => (wt.get(i) || 0) > 0), weight = i => wt.get(i);
+  if (!pool.length) { pool = idx.filter(i => kdMin(ks[i], ds) > 0); weight = i => kdMin(ks[i], ds); }
+  if (!pool.length) { pool = idx; weight = () => 1; }
+  const tot = pool.reduce((a, i) => a + weight(i), 0);
+  const raw = pool.map(i => ({ i, v: D * weight(i) / tot }));
+  raw.forEach(x => { res[x.i] = Math.floor(x.v); });
+  let rest = D - raw.reduce((a, x) => a + res[x.i], 0);
+  raw.sort((a, b) => (b.v - Math.floor(b.v)) - (a.v - Math.floor(a.v)));
+  for (const x of raw) { if (rest <= 0) break; res[x.i]++; rest--; }
+  return out;
+}
+function ueRest(mk) {
+  let ohne = 0, minus = 0;
+  for (const ds of monthDays(mk)) { const d = dayUeList(ds); ohne += d.ohne; minus += d.minus; }
+  return { ohne, minus };
+}
+// Kernzeit gilt an Tagen mit Sollzeit laut Profil; Tage ohne Sollzeit (z. B. Fr, Sa, So) und Feiertage zählen ganz als Überstunden
+const kernTag = ds => sollBase(ds) > 0;
+const kernTageLbl = () => { const w = sollWoche(), frei = [1, 2, 3, 4, 5, 6, 0].filter(i => !w[(i + 6) % 7]).map(i => WD[i]); return frei.length ? `${frei.join(", ")} (ohne Sollzeit) und Feiertage` : "Feiertage"; };
+const kernNote = mk => {
+  const cs = customerStats(mk), su = cs.reduce((a, e) => a + e.ue, 0), { ohne, minus } = ueRest(mk);
+  return `Überstunden je Kunde: Die Überstunden jedes Tages (wie im Zeitkonto) werden auf die Kunden dieses Tages verteilt, nach der Arbeitszeit außerhalb der Kernarbeitszeit ${kernLbl()} (davor, in den Pausen dazwischen und danach; gestempelte Pausen zählen nicht). Fahrzeit zählt zum Kunden davor. ${kernTageLbl()} zählen ganz. Summe je Kunde ${hm(su)} h${ohne ? ` + ohne Kunde ${hm(ohne)} h` : ""}${minus ? ` − Minusstunden an anderen Tagen ${hm(-minus)} h` : ""} = Überstunden im Monat ${hmSigned(su + ohne + minus)} h.`;
+};
 function wrapTxt(g, txt, maxW) {
   const out = []; let ln = "";
   for (const w of txt.split(" ")) { const t = ln ? ln + " " + w : w; if (g.measureText(t).width > maxW && ln) { out.push(ln); ln = w; } else ln = t; }
@@ -875,10 +926,12 @@ function customerStats(mk) {
   const m = new Map();
   for (const ds of monthDays(mk)) {
     const r = getRec(ds);
-    for (const k of ((r && r.kunden) || []).filter(k => !isBetr(k))) {
+    const ks = (r && r.kunden) || [], du = ks.length ? dayUeList(ds).res : [];
+    ks.forEach((k, i) => {
+      if (isBetr(k)) return;
       const key = kKey(k), e = m.get(key) || { key, nr: k.nr || "", name: kCurName(k), min: 0, ue: 0, n: 0 };
-      e.label = kLabel(e); e.min += kdMin(k, ds); e.ue += kdUe(k, ds); e.n++; m.set(key, e);
-    }
+      e.label = kLabel(e); e.min += kdMin(k, ds); e.ue += du[i] || 0; e.n++; m.set(key, e);
+    });
   }
   return [...m.values()].sort((a, b) => b.min - a.min);
 }
@@ -993,7 +1046,7 @@ const isFlex = () => S.settings.modell === "woche";
 const nurStd = () => S.settings.erfassung === "stunden";
 /* Funktionen im Profil ein-/ausblendbar (Standard: alles an). Ausblenden löscht keine Daten. */
 const FUNKTIONEN = { baust: "Baustellen (offene Arbeiten)", fotos: "Fotos pro Tag", mittag: "Mittagspause stempeln", kaffee: "Kaffeepause", betrieb: "Betrieb einstempeln", kunden: "Kunden", km: "Kilometer", projekt: "Projekt / Kostenstelle", verdienst: "Verdienst im Monat" };
-const APP_VER = "5.8";
+const APP_VER = "5.9";
 const on = k => (S.settings.zeigen || {})[k] !== false;
 /* "8", "7,5", "7.25", "7:30" → Minuten (null wenn ungültig) */
 function parseStd(v) {
@@ -1827,7 +1880,7 @@ function viewProfil() {
       <label class="check"><input type="checkbox" id="p-kpab" ${s.kpAbzug !== false ? "checked" : ""}> Kaffeepause von der Arbeitszeit abziehen</label>
       <div class="field"><label for="p-kern">Kernarbeitszeit (für Überstunden je Kunde)</label><input id="p-kern" inputmode="numbers-and-punctuation" value="${esc(kernTxt())}" placeholder="z. B. ${KERN_DEF}"></div>
       <p class="sub" style="margin-top:-4px">Was ein Kundeneinsatz vor, zwischen oder nach diesen Zeiten dauert, steht in der Stundenaufzeichnung bei „Summe je Kunde“ als Überstunden. Feld leer lassen = keine Überstunden-Spalte.</p>
-      <label class="check"><input type="checkbox" id="p-kernfrei" ${s.kernFrei ? "checked" : ""}> An Tagen ohne Sollzeit (z. B. Fr, Sa, Sonn- und Feiertag) zählt der ganze Einsatz als Überstunden</label>
+      <p class="sub" style="margin-top:-4px">Die Kernzeit gilt an den Tagen mit Sollzeit (oben bei Arbeitszeit). Tage ohne Sollzeit, z. B. Fr und Sa mit 0 Stunden, sowie Sonn- und Feiertage zählen ganz als Überstunden.</p>
       <div id="p-err" class="err" hidden></div>
       <button class="btn primary" type="submit">Speichern</button>
     </form>
@@ -2749,7 +2802,7 @@ function buildNachweisKunden(mk) {
   <table class="nw-t nw-ks"><thead><tr><th>Kd.-Nr.</th><th>Kunde</th><th>Einsätze</th><th>Stunden</th><th>Dezimal</th>${kernOn() ? `<th>Über&shy;stunden</th><th>Dezimal</th>` : ""}</tr></thead>
   <tbody>${cs.map(e => `<tr><td>${esc(e.nr)}</td><td class="kn">${esc(e.name)}</td><td>${e.n}</td><td><b>${hm(e.min)}</b></td><td>${dec(e.min)}</td>${kernOn() ? `<td class="ue"><b>${e.ue ? hm(e.ue) : "–"}</b></td><td>${e.ue ? dec(e.ue) : ""}</td>` : ""}</tr>`).join("")}</tbody>
   ${kernOn() ? `<tfoot><tr><td colspan="2">Summe</td><td>${cs.reduce((a, e) => a + e.n, 0)}</td><td>${hm(cs.reduce((a, e) => a + e.min, 0))}</td><td>${dec(cs.reduce((a, e) => a + e.min, 0))}</td><td>${hm(cs.reduce((a, e) => a + e.ue, 0))}</td><td>${dec(cs.reduce((a, e) => a + e.ue, 0))}</td></tr></tfoot>` : ""}</table>
-  ${kernOn() ? `<p class="small">${esc(kernNote())}</p>` : ""}
+  ${kernOn() ? `<p class="small">${esc(kernNote(mk))}</p>` : ""}
 </div>`;
 }
 function buildNachweis(mk) {
@@ -2942,7 +2995,7 @@ function nachweisPng(mk) {
       const c3 = (txt, i) => { const [, x, a] = sc[i]; pgx.font = F(700, 16); pgx.textAlign = a === "r" ? "right" : "left"; pgx.fillStyle = "#111"; pgx.fillText(txt, x, m); };
       c3("Summe", 0); c3(String(cs.reduce((a, e) => a + e.n, 0)), 2); c3(hm(sm), 3); c3(dec(sm), 4); c3(hm(su), 5); c3(dec(su), 6);
       yy += KR + 8; pgx.font = F(400, 13.5); pgx.textAlign = "left"; pgx.fillStyle = GRAY;
-      for (const ln of wrapTxt(pgx, kernNote(), R - L)) { pgx.fillText(ln, L, yy + 8); yy += 20; }
+      for (const ln of wrapTxt(pgx, kernNote(mk), R - L)) { pgx.fillText(ln, L, yy + 8); yy += 20; }
     }
   }
   return Promise.all(pages.map(c => new Promise(res => c.toBlob(b => res(b), "image/png"))));
@@ -3072,7 +3125,7 @@ function buildXlsx(mk) {
     kr.push([{ t: "Summe", s: 5 }, null, null, null, null, null, { f: `SUM(G${kFirst}:G${kr.length})`, v: H(customerStats(mk).reduce((a, e) => a + e.min, 0) + t.betr), s: 4 }]);
     kr.push([], [{ t: "Je Kunde", s: 5 }], ["Kd.-Nr.", "Kunde", "Einsätze", "Stunden (h)", ...(kernOn() ? ["Überstunden (h)"] : [])].map(x => ({ t: x, s: 1 })));
     for (const e of customerStats(mk)) kr.push([e.nr || "", e.name, { n: e.n, s: 0 }, { n: H(e.min), s: 3 }, ...(kernOn() ? [{ n: H(e.ue), s: 3 }] : [])]);
-    if (kernOn()) kr.push([kernNote()]);
+    if (kernOn()) kr.push([kernNote(mk)]);
     const mats = customerStats(mk).filter(e => matOf(e.label));
     if (mats.length) { kr.push([], [{ t: "Material fürs nächste Mal", s: 5 }]); for (const e of mats) for (const x of matOf(e.label).split("\n")) kr.push([e.nr || "", e.name, x]); }
     sheets.push(["Kunden", sheetXml(kr, [12, 5, 9, 24, 8, 8, 10, 40], 3)]);
@@ -3132,7 +3185,7 @@ function buildCsv(mk) {
     if (mats.length) { L([]); L(["Materialliste fürs nächste Mal"]); L(["Kd.-Nr.", "Kunde", "Material"]); for (const e of mats) for (const x of matOf(e.label).split("\n")) L([e.nr || "", e.name, x]); }
     L([]); L(["Summe je Kunde"]); L(["Kd.-Nr.", "Kunde", "Einsätze", "Stunden (h)", ...(kernOn() ? ["Überstunden (h)"] : [])]);
     for (const e of cs) L([e.nr || "", e.name, e.n, dec(e.min), ...(kernOn() ? [dec(e.ue)] : [])]);
-    if (kernOn()) L([kernNote()]);
+    if (kernOn()) L([kernNote(mk)]);
   }
   L([]); L(["Unterschrift Mitarbeiter", ""]); L(["Unterschrift Arbeitgeber", ""]);
   return "﻿" + lines.join("\r\n");
@@ -3505,7 +3558,7 @@ document.addEventListener("submit", e => {
     s.kpMin = Math.max(1, Math.min(120, Math.round(Number($("p-kp").value) || 10))); s.kpAbzug = $("p-kpab").checked;
     const kernIn = $("p-kern").value.trim(), kernP = parseKern(kernIn);
     if (kernIn && (!kernP || !kernP.length)) { errEl.textContent = "Kernarbeitszeit bitte so eingeben: 06:30–09:00, 09:15–12:15, 13:00–17:30"; errEl.hidden = false; return; }
-    s.kernzeit = kernIn ? kernP.map(([a, b]) => `${hmClock(a)}–${hmClock(b)}`).join(", ") : ""; s.kernFrei = $("p-kernfrei").checked;
+    s.kernzeit = kernIn ? kernP.map(([a, b]) => `${hmClock(a)}–${hmClock(b)}`).join(", ") : ""; delete s.kernFrei;
     saveSettings(); toast("Profil gespeichert."); render();
   }
 });
