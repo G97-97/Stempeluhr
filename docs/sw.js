@@ -1,5 +1,5 @@
-// Stempeluhr Offline-Cache (Version 34569dc56e)
-const CACHE = "stempeluhr-34569dc56e", OCR = "stempeluhr-ocr-5.1.1";
+// Stempeluhr Offline-Cache (Version 3071edb4f5)
+const CACHE = "stempeluhr-3071edb4f5", OCR = "stempeluhr-ocr-5.1.1";
 const FILES = ["./", "index.html", "manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable.png", "apple-touch-icon.png", "fonts/f1.woff2", "fonts/f2.woff2", "fonts/f3.woff2", "fonts/f4.woff2", "fonts/f5.woff2", "fonts/f6.woff2"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE && k !== OCR).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
