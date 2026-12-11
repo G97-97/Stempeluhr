@@ -661,18 +661,28 @@ const kernOn = () => kernFenster().length > 0;
 const kernLbl = () => kernFenster().map(([a, b]) => `${hmClock(a)}–${hmClock(b)}`).join(", ");
 const hmClock = m => `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
 // Überstunden eines Einsatzes = Dauer minus Anteil in der Kernzeit; an Tagen ohne Sollzeit wahlweise alles
+// Pausen des Tages (Mittag gestempelt, Kaffeepause mit Uhrzeit) als Zeitfenster; sie sind keine Arbeitszeit
+function dayBreaks(ds) {
+  const r = getRec(ds) || {}, out = [], ls = toMin(r.ls), le = toMin(r.le);
+  if (ls != null && le != null) out.push([ls, le < ls ? le + 1440 : le]);
+  if (S.settings.kpAbzug !== false) for (const k of r.kp || []) { const t = toMin(k.at), m = Number(k.min) || 0; if (t != null && m > 0) out.push([t, t + m]); }
+  return out;
+}
+// Überstunden eines Einsatzes = gearbeitete Zeit außerhalb der Kernzeit (Pausen zählen nicht);
+// an Tagen ohne Sollzeit laut Profil und an Feiertagen die ganze gearbeitete Zeit
 function kdUe(k, ds) {
   const w = kernFenster(); if (!w.length || !k.from) return 0;
   const dur = kdMin(k, ds); if (!dur) return 0;
-  if (!kernTag(ds)) return dur;
-  const a = toMin(k.from), b = a + dur; let core = 0;
-  for (const [x, y] of w) for (const o of [0, 1440]) core += Math.max(0, Math.min(b, y + o) - Math.max(a, x + o));
-  return Math.max(0, dur - core);
+  const a = toMin(k.from), b = a + dur, core = kernTag(ds);
+  const aus = (p, q) => { let c = 0; if (core) for (const [x, y] of w) for (const o of [0, 1440]) c += overlap(p, q, x + o, y + o); return Math.max(0, q - p - c); };
+  let ue = aus(a, b);
+  for (const [p, q] of dayBreaks(ds)) for (const o of [0, 1440]) { const p2 = Math.max(a, p + o), q2 = Math.min(b, q + o); if (q2 > p2) ue -= aus(p2, q2); }
+  return Math.max(0, ue);
 }
 // Kernzeit gilt an Tagen mit Sollzeit laut Profil; Tage ohne Sollzeit (z. B. Fr, Sa, So) und Feiertage zählen ganz als Überstunden
 const kernTag = ds => sollBase(ds) > 0;
 const kernTageLbl = () => { const w = sollWoche(), frei = [1, 2, 3, 4, 5, 6, 0].filter(i => !w[(i + 6) % 7]).map(i => WD[i]); return frei.length ? `${frei.join(", ")} (ohne Sollzeit) und Feiertage` : "Feiertage"; };
-const kernNote = () => `Überstunden je Kunde = Einsatzzeit außerhalb der Kernarbeitszeit ${kernLbl()} (davor, in den Pausen dazwischen und danach); ${kernTageLbl()} zählen ganz als Überstunden.`;
+const kernNote = () => `Überstunden je Kunde = gearbeitete Einsatzzeit außerhalb der Kernarbeitszeit ${kernLbl()} (davor, in den Pausen dazwischen und danach; gestempelte Pausen zählen nicht); ${kernTageLbl()} zählen ganz als Überstunden. Die Überstunden im Zeitkonto (Ist minus Soll) rechnen dagegen den ganzen Tag: auch Zeit ohne Kunde (z. B. Fahrt) und Kaffeepausen in der Kernzeit wirken sich dort aus.`;
 function wrapTxt(g, txt, maxW) {
   const out = []; let ln = "";
   for (const w of txt.split(" ")) { const t = ln ? ln + " " + w : w; if (g.measureText(t).width > maxW && ln) { out.push(ln); ln = w; } else ln = t; }
