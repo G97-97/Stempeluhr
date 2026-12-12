@@ -208,6 +208,10 @@ button { cursor: pointer; }
 .kp-erow { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) 44px; gap: 8px; align-items: end; }
 .kp-erow .icon-btn { width: 44px; height: 46px; }
 .kd-open { cursor: pointer; min-width: 0; }
+.kd-quick { margin-top: 12px; }
+.kd-quick small { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.kd-quick .btn-row { flex-wrap: wrap; }
+.kd-qb { flex: 1 1 auto; min-height: 44px; font-size: 14px; justify-content: center; text-align: center; white-space: normal; }
 .knr { display: inline-block; font-family: var(--f-num); font-size: 12px; font-weight: 600; padding: 1px 6px; border-radius: 6px; background: var(--blue-soft); color: var(--blue); vertical-align: 1px; }
 .ks-row { width: 100%; border: 0; border-bottom: 1px solid var(--line); background: none; text-align: left; font: inherit; color: inherit; }
 .ks-row svg { color: var(--muted); width: 18px; }
@@ -820,6 +824,23 @@ function knownCustomers() {
   }
   return [...m.values()].sort((a, b) => b.n - a.n || a.label.localeCompare(b.label, "de")).map(x => x.label);
 }
+// Zuletzt besuchte Kunden (neueste zuerst), für die Schnellwahl auf „Heute“
+function recentCustomers(n, skip) {
+  const out = [], seen = new Set(skip || []);
+  for (const mk of Object.keys(S.months).sort().reverse()) for (const dd of Object.keys(S.months[mk].days || {}).sort().reverse()) {
+    const ks = (S.months[mk].days[dd].kunden || []).slice().sort((a, b) => (b.from || "").localeCompare(a.from || ""));
+    for (const k of ks) { if (!k.name || isBetr(k)) continue; const key = kKey(k); if (seen.has(key)) continue; seen.add(key); out.push(kLabel({ nr: k.nr, name: kCurName(k) })); if (out.length >= n) return out; }
+  }
+  return out;
+}
+const plus1 = hmv => pad(Math.floor(((toMin(hmv) + 1) % 1440) / 60)) + ":" + pad((toMin(hmv) + 1) % 60);
+/* Kunde wechseln (v6.0): Wer einen neuen Kunden startet, beendet damit den laufenden Einsatz (auch Betrieb) genau zu
+   dieser Uhrzeit. So entsteht keine Lücke und es läuft nie etwas doppelt. Gibt den beendeten Einsatz zurück. */
+function endRunning(r, at) {
+  let ended = null;
+  for (const x of r.kunden || []) if (x.from && !x.to) { x.to = toMin(at) > toMin(x.from) ? at : plus1(x.from); ended = x; }
+  return ended;
+}
 function customerStats(mk) {
   const m = new Map();
   for (const ds of monthDays(mk)) {
@@ -1286,11 +1307,13 @@ function viewHeute() {
   let warn = "";
   if (S.settings.pauseHinweis && !c.std && c.worked > 360 && c.brk < 30 && c.state !== "pause") warn = `<div class="note">Mehr als 6 Stunden ohne 30 Minuten Pause. Gesetzlich ist ab 6 Stunden Arbeitszeit eine Ruhepause von mindestens 30 Minuten vorgeschrieben.</div>`;
   const kd = r.kunden || [], kdRun = kd.findIndex(k => k.from && !k.to);
+  const runKd = kdRun >= 0 && !isBetr(kd[kdRun]) ? kd[kdRun] : null, quick = c.state === "done" ? [] : recentCustomers(3, runKd ? [kKey(runKd)] : []);
   const kundenCard = `<section class="card">
     <div class="row"><h2 style="margin:0">Kunden heute</h2>${kd.length ? `<span class="num" style="color:var(--muted);font-size:13px">${hm(kd.reduce((a, k) => a + kdMin(k, ds), 0))} h</span>` : ""}</div>
     ${kd.length ? `<div class="list">${kd.map((k, i) => `<div class="li"><div class="kd-open" data-act="kdnote" data-i="${i}" role="button" tabindex="0"><b>${isBetr(k) ? "🏭 " : ""}${k.nr ? `<span class="knr">${esc(k.nr)}</span> ` : ""}${esc(k.name)}</b>${k.to ? "" : ' <span class="chip k-work">läuft</span>'}<small class="num">${esc(k.from)}–${esc(k.to || "jetzt")} · ${hm(kdMin(k, ds))} h${k.note ? " · " + esc(k.note) : ""}</small>${!isBetr(k) && bsOpen(kLabel(k)).length ? `<div class="todo-hint" data-act="tab" data-tab="baust">📝 Noch offen: ${esc(bsOpen(kLabel(k)).map(x => x.t).join(" · "))}</div>` : ""}${matOf(kLabel(k)) ? `<div class="mat">📦 ${esc(matOf(kLabel(k))).replace(/\n/g, " · ")}</div>` : ""}</div><div class="kd-acts"><button class="btn ghost" data-act="kdnote" data-i="${i}" aria-label="Notiz zu ${esc(k.name)}">${ICON.pen}</button>${k.to ? "" : `<button class="btn primary" data-act="kdstop" data-i="${i}">Fertig</button>`}</div></div>`).join("")}</div>`
-      : `<p class="hint" style="margin:8px 0 0">Tippe auf „Beim Kunden angekommen“, wenn du bei einer Kundschaft anfängst. Die Zeit läuft, bis du „Fertig“ tippst.</p>`}
-    <div class="btn-row" style="margin-top:12px">${kdRun < 0 || isBetr(kd[kdRun]) ? `<button class="btn primary grow" data-act="kdstart" data-ds="${ds}">Beim Kunden angekommen</button>` : ""}<button class="btn grow" data-act="kdadd" data-ds="${ds}">+ Nachtragen</button></div>
+      : `<p class="hint" style="margin:8px 0 0">Tippe auf „Beim Kunden angekommen“, wenn du bei einer Kundschaft anfängst. Die Zeit läuft, bis du „Fertig“ tippst oder den nächsten Kunden startest.</p>`}
+    ${quick.length ? `<div class="kd-quick"><small>${runKd ? "Wechseln zu (ein Tipp):" : "Schnellstart (ein Tipp):"}</small><div class="btn-row">${quick.map(n => `<button class="btn kd-qb" data-act="kdquick" data-name="${esc(n)}">${esc(n)}</button>`).join("")}</div></div>` : ""}
+    <div class="btn-row" style="margin-top:12px">${runKd ? `<button class="btn primary grow" data-act="kdstart" data-ds="${ds}">⇄ Kunde wechseln</button>` : `<button class="btn primary grow" data-act="kdstart" data-ds="${ds}">Beim Kunden angekommen</button>`}<button class="btn grow" data-act="kdadd" data-ds="${ds}">+ Nachtragen</button></div>
   </section>`;
   const absToday = (r.abs || []).map(a => `<span class="chip k-violet">${esc((PARTIAL[a.type] || {}).label || a.type)} ${esc(a.from)}–${esc(a.to)}</span>`).join(" ");
 
@@ -1957,10 +1980,14 @@ function isEmptyRec(r, ds) {
 }
 
 function openKunde(ds, mode) {
-  const top = knownCustomers().slice(0, 6);
+  const run = ((getRec(ds) || {}).kunden || []).find(k => k.from && !k.to);
+  const rec = recentCustomers(6, run && !isBetr(run) ? [kKey(run)] : []);
+  const top = [...new Set([...rec, ...knownCustomers()])].filter(n => !(run && !isBetr(run) && n === kLabel({ nr: run.nr, name: kCurName(run) }))).slice(0, 6);
+  const sw = mode === "start" && run && !isBetr(run);
   openSheet(`${kdDatalist()}
-    <h3>${mode === "start" ? "Beim Kunden angekommen" : "Kundeneinsatz nachtragen"}</h3>
-    <p class="sub">${mode === "start" ? "Die Zeit läuft ab jetzt, bis du bei diesem Kunden auf „Fertig“ tippst." : "Kunde mit Von- und Bis-Zeit eintragen."}</p>
+    <h3>${sw ? "Kunde wechseln" : mode === "start" ? "Beim Kunden angekommen" : "Kundeneinsatz nachtragen"}</h3>
+    <p class="sub">${mode === "start" ? "Die Zeit läuft ab jetzt, bis du auf „Fertig“ tippst oder den nächsten Kunden startest." : ds === todayDs() ? "Kunde mit Von-Zeit eintragen. Bist du noch dort, lass „Bis“ leer." : "Kunde mit Von- und Bis-Zeit eintragen."}</p>
+    ${run ? `<div class="note" style="margin-bottom:12px">${isBetr(run) ? "🏭 Betrieb" : `<b>${esc(run.name)}</b>`} läuft seit ${esc(run.from)} und endet automatisch zur ${mode === "start" ? "Ankunftszeit" : "Von-Zeit"} des neuen Kunden.</div>` : ""}
     <form class="form" id="kd-form" data-mode="${mode}">
       <div class="field"><label for="k-name">Kunde</label><input id="k-name" list="kd-list" autocomplete="off" placeholder="Nummer oder Name, z. B. 1234 Huber" required></div>
       ${top.length ? `<div class="btn-row">${top.map(n => `<button type="button" class="chip" style="border:0;padding:8px 12px;font-size:13px" data-act="kdpick" data-name="${esc(n)}">${esc(n)}</button>`).join("")}</div>` : ""}
@@ -3169,6 +3196,20 @@ document.addEventListener("click", async e => {
     case "edit": openEditor(el.dataset.ds); break;
     case "partial": openPartial(el.dataset.ds); break;
     case "kdstart": openKunde(el.dataset.ds, "start"); break;
+    case "kdquick": {
+      const ds = todayDs(), prev = getRec(ds), r = clone(prev || { kind: holidayName(ds) ? "feiertag" : "arbeit" }), now = nowHM(), rk = resolveKunde(el.dataset.name);
+      if (!rk.name) break;
+      const run = (r.kunden || []).find(x => x.from && !x.to);
+      if (run && kKey(run) === kKey(rk)) { toast(`${run.name} läuft schon`); break; }
+      if (run && toMin(now) <= toMin(run.from)) { toast(`${isBetr(run) ? "Betrieb" : run.name} hat gerade erst begonnen. Bitte in einer Minute noch einmal.`); break; }
+      learnKunde(rk);
+      const ended = endRunning(r, now), k = { name: rk.name, from: now }; if (rk.nr) k.nr = rk.nr;
+      const stampIn = !r.in && !nurStd(); if (stampIn) r.in = now;
+      r.kunden = (r.kunden || []).concat(k).sort((a, b) => a.from.localeCompare(b.from));
+      lastUndo = { ds, prev: prev ? clone(prev) : null };
+      setRec(ds, r); try { navigator.vibrate && navigator.vibrate(30); } catch (x) {}
+      toast(`${rk.name} ab ${now}${ended ? ` · ${isBetr(ended) ? "Betrieb" : ended.name} bis ${ended.to}` : ""}${stampIn ? " · Arbeitsbeginn gestempelt" : ""}`, true); render(); break;
+    }
     case "kdadd": openKunde(el.dataset.ds, "add"); break;
     case "kdpick": $("k-name").value = el.dataset.name; showKdMat(); break;
     case "closedok": S.settings.closedNotice = null; saveSettings(); render(); break;
@@ -3336,16 +3377,22 @@ document.addEventListener("submit", e => {
     const fail = m => { errEl.textContent = m; errEl.hidden = false; };
     if (!name) return fail(rk.nr ? `Kundennummer ${rk.nr} ist noch nicht im Kundenstamm. Bitte „${rk.nr} Name“ eintragen.` : "Bitte Nummer oder Name des Kunden eintragen.");
     if (!ds || !from) return fail("Bitte Datum und Von-Zeit eintragen.");
-    if (mode === "add" && (!to || to === from)) return fail("Bitte eine Bis-Zeit eintragen, die sich von der Von-Zeit unterscheidet.");
+    if (mode === "add" && !to && ds !== todayDs()) return fail("Bitte eine Bis-Zeit eintragen.");
+    if (to && to === from) return fail("Bitte eine Bis-Zeit eintragen, die sich von der Von-Zeit unterscheidet.");
     const r = clone(getRec(ds) || { kind: holidayName(ds) ? "feiertag" : "arbeit" });
+    const run = (r.kunden || []).find(x => x.from && !x.to);
+    // Der laufende Einsatz endet zur Von-Zeit des neuen Kunden – dafür muss der neue nach dessen Beginn anfangen
+    if (run && (mode === "start" || !to) && toMin(from) <= toMin(run.from)) return fail(`${isBetr(run) ? "Betrieb" : run.name} läuft seit ${run.from}. Der neue Kunde muss später anfangen.`);
     learnKunde(rk);
     const k = { name, from }; if (rk.nr) k.nr = rk.nr; if (to) k.to = to; const note = $("k-note").value.trim(); if (note) k.note = note;
-    // Beim Start endet ein laufender Einsatz (z. B. Betrieb) zur Ankunftszeit
-    if (mode === "start") for (const x of r.kunden || []) if (x.from && !x.to) x.to = toMin(from) > toMin(x.from) ? from : pad(Math.floor(((toMin(x.from) + 1) % 1440) / 60)) + ":" + pad((toMin(x.from) + 1) % 60);
+    const prevRec = getRec(ds) ? clone(getRec(ds)) : null;
+    const ended = run && toMin(from) > toMin(run.from) ? endRunning(r, from) : null;
+    const stampIn = !r.in && !nurStd() && ds === todayDs() && !to;
+    if (stampIn) r.in = from;
     r.kunden = (r.kunden || []).concat(k).sort((a, b) => a.from.localeCompare(b.from));
-    lastUndo = { ds, prev: getRec(ds) ? clone(getRec(ds)) : null };
+    lastUndo = { ds, prev: prevRec };
     setRec(ds, r); closeSheet();
-    toast(mode === "start" ? `${name} ab ${from} gestartet` : `${name} ${from}–${to} eingetragen`, true); render();
+    toast(`${to ? `${name} ${from}–${to} eingetragen` : `${name} ab ${from} gestartet`}${ended ? ` · ${isBetr(ended) ? "Betrieb" : ended.name} bis ${ended.to}` : ""}${stampIn ? " · Arbeitsbeginn gestempelt" : ""}`, true); render();
   } else if (f.id === "kdnote-form") {
     const ds = todayDs(), prev = getRec(ds), r = clone(prev || {}), k = (r.kunden || [])[+f.dataset.i];
     if (!k) { closeSheet(); return; }
