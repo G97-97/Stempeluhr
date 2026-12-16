@@ -774,11 +774,11 @@ function dayBreaks(ds) {
   if (S.settings.kpAbzug !== false) for (const k of r.kp || []) { const t = toMin(k.at), m = Number(k.min) || 0; if (t != null && m > 0) out.push([t, t + m]); }
   return out;
 }
-/* Überstunden je Kunde (v5.9): Die Überstunden des Tages (Ist minus Soll, wie im Zeitkonto) werden ganz auf die
-   Kunden dieses Tages verteilt, nach der Zeit, die beim jeweiligen Kunden außerhalb der Kernzeit gearbeitet wurde.
-   Jeder Kunde bekommt dafür die Zeit bis zum nächsten Kunden (Fahrt zählt zum vorigen), der erste ab Arbeitsbeginn,
-   der letzte bis Arbeitsende. An Tagen ohne Sollzeit laut Profil und an Feiertagen zählt die ganze Zeit.
-   Ergebnis: res[i] passend zu rec.kunden[i]; ohne = Überstunden an Tagen ohne Kunden; minus = Minusstunden des Tages. */
+/* Überstunden je Kunde (v6.1): Nur Zeit, die tatsächlich beim Kunden gearbeitet wurde (zwischen Kunde-Ein- und
+   Ausstempeln, ohne gestempelte Pausen) und außerhalb der Kernzeit liegt; an Tagen ohne Sollzeit laut Profil und an
+   Feiertagen die ganze Zeit beim Kunden. Zeit in der Firma vor dem ersten Kunden, Fahrten usw. zählen zu keinem Kunden.
+   Höchstens so viel, wie der Tag Überstunden hat (Ist minus Soll); sonst anteilig gekürzt.
+   Ergebnis: res[i] passend zu rec.kunden[i]; ohne = Überstunden des Tages, die bei keinem Kunden anfielen; minus = Minusstunden. */
 function dayUeList(ds) {
   const r = getRec(ds) || {}, ks = r.kunden || [], res = ks.map(() => 0), out = { res, ohne: 0, minus: 0 };
   if (!kernOn() || (!ks.length && !r.in && r.std == null)) return out;
@@ -786,29 +786,13 @@ function dayUeList(ds) {
   const D = c.saldo;
   if (D < 0) { out.minus = D; return out; }
   if (!D) return out;
-  const idx = ks.map((_, i) => i).filter(i => !isBetr(ks[i]) && (ks[i].name || ks[i].nr));
-  if (!idx.length) { out.ohne = D; return out; }
   const w = kernFenster(), core = kernTag(ds), brks = dayBreaks(ds);
   const aus = (p, q) => { let x = 0; if (core) for (const [a, b] of w) for (const o of [0, 1440]) x += overlap(p, q, a + o, b + o); return Math.max(0, q - p - x); };
   const arbeitAus = (p, q) => { let u = aus(p, q); for (const [a, b] of brks) for (const o of [0, 1440]) { const p2 = Math.max(p, a + o), q2 = Math.min(q, b + o); if (q2 > p2) u -= aus(p2, q2); } return Math.max(0, u); };
-  const wt = new Map(), timed = idx.filter(i => ks[i].from && kdMin(ks[i], ds) > 0);
-  if (timed.length) {
-    const tIn = toMin(r.in), base = tIn != null ? tIn : Math.min(...timed.map(i => toMin(ks[i].from)));
-    const nm = t => t < base ? t + 1440 : t;
-    timed.sort((a, b) => nm(toMin(ks[a].from)) - nm(toMin(ks[b].from)));
-    const tOut = toMin(r.out), dayEnd = tOut != null ? nm(tOut) : (ds === todayDs() ? nm(nowMin()) : null);
-    timed.forEach((i, j) => {
-      const f = nm(toMin(ks[i].from)), e = f + kdMin(ks[i], ds);
-      const st = j === 0 ? Math.min(base, f) : f;
-      const en = j < timed.length - 1 ? Math.max(e, nm(toMin(ks[timed[j + 1]].from))) : Math.max(e, dayEnd != null ? dayEnd : e);
-      wt.set(i, arbeitAus(st, en));
-    });
-  }
-  let pool = idx.filter(i => (wt.get(i) || 0) > 0), weight = i => wt.get(i);
-  if (!pool.length) { pool = idx.filter(i => kdMin(ks[i], ds) > 0); weight = i => kdMin(ks[i], ds); }
-  if (!pool.length) { pool = idx; weight = () => 1; }
-  const tot = pool.reduce((a, i) => a + weight(i), 0);
-  const raw = pool.map(i => ({ i, v: D * weight(i) / tot }));
+  const U = ks.map((k, i) => { if (isBetr(k) || !(k.name || k.nr) || !k.from) return 0; const dur = kdMin(k, ds); if (!dur) return 0; const f = toMin(k.from); return arbeitAus(f, f + dur); });
+  const sum = U.reduce((a, v) => a + v, 0);
+  if (sum <= D) { U.forEach((v, i) => { res[i] = v; }); out.ohne = D - sum; return out; }
+  const raw = U.map((v, i) => ({ i, v: D * v / sum })).filter(x => x.v > 0);
   raw.forEach(x => { res[x.i] = Math.floor(x.v); });
   let rest = D - raw.reduce((a, x) => a + res[x.i], 0);
   raw.sort((a, b) => (b.v - Math.floor(b.v)) - (a.v - Math.floor(a.v)));
@@ -825,7 +809,7 @@ const kernTag = ds => sollBase(ds) > 0;
 const kernTageLbl = () => { const w = sollWoche(), frei = [1, 2, 3, 4, 5, 6, 0].filter(i => !w[(i + 6) % 7]).map(i => WD[i]); return frei.length ? `${frei.join(", ")} (ohne Sollzeit) und Feiertage` : "Feiertage"; };
 const kernNote = mk => {
   const cs = customerStats(mk), su = cs.reduce((a, e) => a + e.ue, 0), { ohne, minus } = ueRest(mk);
-  return `Überstunden je Kunde: Die Überstunden jedes Tages (wie im Zeitkonto) werden auf die Kunden dieses Tages verteilt, nach der Arbeitszeit außerhalb der Kernarbeitszeit ${kernLbl()} (davor, in den Pausen dazwischen und danach; gestempelte Pausen zählen nicht). Fahrzeit zählt zum Kunden davor. ${kernTageLbl()} zählen ganz. Summe je Kunde ${hm(su)} h${ohne ? ` + ohne Kunde ${hm(ohne)} h` : ""}${minus ? ` − Minusstunden an anderen Tagen ${hm(-minus)} h` : ""} = Überstunden im Monat ${hmSigned(su + ohne + minus)} h.`;
+  return `Überstunden je Kunde: nur Zeit, die beim Kunden gearbeitet wurde (zwischen Kunde-Ein- und Ausstempeln, ohne gestempelte Pausen) und außerhalb der Kernarbeitszeit ${kernLbl()} liegt (davor, in den Pausen dazwischen und danach). ${kernTageLbl()}: die ganze Zeit beim Kunden. Die Überstunden sind in den Stunden schon enthalten. Summe je Kunde ${hm(su)} h${ohne ? ` + nicht beim Kunden (Firma, Fahrt) ${hm(ohne)} h` : ""}${minus ? ` − Minusstunden an anderen Tagen ${hm(-minus)} h` : ""} = Überstunden im Monat ${hmSigned(su + ohne + minus)} h.`;
 };
 function wrapTxt(g, txt, maxW) {
   const out = []; let ln = "";
@@ -1067,7 +1051,7 @@ const isFlex = () => S.settings.modell === "woche";
 const nurStd = () => S.settings.erfassung === "stunden";
 /* Funktionen im Profil ein-/ausblendbar (Standard: alles an). Ausblenden löscht keine Daten. */
 const FUNKTIONEN = { baust: "Baustellen (offene Arbeiten)", fotos: "Fotos pro Tag", mittag: "Mittagspause stempeln", kaffee: "Kaffeepause", betrieb: "Betrieb einstempeln", kunden: "Kunden", km: "Kilometer", projekt: "Projekt / Kostenstelle", verdienst: "Verdienst im Monat" };
-const APP_VER = "6.0";
+const APP_VER = "6.1";
 const on = k => (S.settings.zeigen || {})[k] !== false;
 /* "8", "7,5", "7.25", "7:30" → Minuten (null wenn ungültig) */
 function parseStd(v) {
